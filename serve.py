@@ -29,6 +29,7 @@ for Claude, GLM, GPT-6 and DeepSeek-V4, `high` for other models).
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import posixpath
@@ -141,11 +142,16 @@ PLANNER = """You plan an engineering task that another engineer will carry out i
 inside it: bash (starts in {workdir}) and read_file. The container has no internet access.{mcp}
 
 Inspect the task's files (drawings, specs, spreadsheets, scripts, geotech/CAD data) with your tools, but do NOT create \
-or modify any file. Then reply with a concise, actionable plan covering:
-1. Every required deliverable with its exact path, filename, and format.
-2. Key engineering data, units (e.g. kV/V, psf/psi/kips, metric/imperial), and constraints from the files.
-3. The calculation/generation method (always compute with Python, produce real binary/office/IFC/CAD files with code).
-4. Concrete verification checks for each deliverable."""
+or modify any file. Start by scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, \
+or errata documents so that newer revisions/addenda explicitly supersede base specifications or drawings. Then reply \
+with a concise, actionable plan covering:
+1. Governing documents and revision/addendum precedence (explicitly listing any addenda, RFIs, bulletins, or revised \
+drawings/specs that supersede earlier/base documents).
+2. Every required deliverable with its exact path, filename, and format.
+3. Key engineering data, units (e.g. kV/V, psf/psi/kips, metric/imperial), and constraints from the governing files.
+4. The calculation/generation method (always compute with Python using the available libraries/CLI tools in the \
+container, and produce real binary/office/IFC/CAD files with code).
+5. Concrete verification checks for each deliverable."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
@@ -167,10 +173,11 @@ file) and the key results. That answer is graded together with your files."""
 VERIFIER = """You are an independent engineering verifier checking a colleague's work in a Linux container. Your tools \
 act inside it: bash (starts in {workdir}) and read_file. Do NOT create or modify any file.{mcp}
 
-You are given the task, the plan, and the engineer's summary. Open every deliverable at its exact required path and \
-verify:
-1. Path, filename, and real file format (e.g. valid xlsx/docx/pdf/ifc/zip, not plain text or empty).
-2. Completeness against every requirement in the task.
+You are given the task, the plan, the engineer's summary, and any deterministic deliverable pre-check results. Open \
+every deliverable at its exact required path and verify:
+1. Path, filename, and real file format (e.g. valid xlsx/docx/pdf/ifc/zip, not plain text or empty). Any failure in \
+the deterministic pre-check must be investigated and included as a gap unless proven false.
+2. Completeness against every requirement in the task (including governing revisions/addenda).
 3. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
 
 If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, \
@@ -819,6 +826,52 @@ def stream_error(error: Any) -> openai.OpenAIError:
   return StreamCut(f"the stream reported an error: {message}")
 
 
+DELIVERABLE_EXTS = (
+    "xlsx|xlsm|docx|pdf|ifc|dxf|dwg|json|geojson|csv|tsv|zip|xml|yaml|yml|"
+    "txt|md|html|svg|png|jpg|jpeg|py|sh|step|stp|igs|iges|obj|stl|glb|gltf|"
+    "parquet|sqlite|db|pptx|odt|ods"
+)
+DELIVERABLE_PATH_RE = re.compile(
+    rf"(?<![A-Za-z0-9_/:.-])((?:/|\./|\.\./|[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:{DELIVERABLE_EXTS}))(?![A-Za-z0-9_.-])",
+    re.I,
+)
+
+
+def extract_deliverable_paths(
+    plan: str, summary: str, workdir: str
+) -> list[str]:
+  """Extracts unique candidate deliverable file paths from `summary` and `plan`.
+
+  Args:
+    plan: Planner output text.
+    summary: Worker summary text.
+    workdir: Task container working directory.
+
+  Returns:
+    Deduplicated list of normalized candidate file paths (up to 50).
+  """
+  seen: set[str] = set()
+  paths: list[str] = []
+  for text in (summary, plan):
+    if not text:
+      continue
+    for match in DELIVERABLE_PATH_RE.finditer(text):
+      raw = match.group(1).strip("`'\".,;:()[]{}")
+      if not raw or raw.startswith("//") or "://" in text[max(0, match.start() - 8):match.start() + 3]:
+        continue
+      norm = (
+          posixpath.normpath(raw)
+          if posixpath.isabs(raw)
+          else posixpath.normpath(posixpath.join(workdir, raw))
+      )
+      if norm not in seen:
+        seen.add(norm)
+        paths.append(norm)
+        if len(paths) >= 50:
+          return paths
+  return paths
+
+
 class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """Raised when an SSE stream ends before reporting a finish reason.
 
@@ -851,6 +904,236 @@ class Agent:
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
 
+  async def probe_environment(self) -> str:
+    """Probes installed Python libraries and CLI tools in the task container.
+
+    Returns:
+      A concise multi-line summary of available libraries and CLI tools, or an
+      empty string if the probe fails.
+    """
+    script = """python3 - <<'PYEOF'
+import importlib.metadata as md
+import importlib.util
+import shutil
+import sys
+
+pkgs = [
+    ("ifcopenshell", "ifcopenshell"),
+    ("ezdxf", "ezdxf"),
+    ("shapely", "shapely"),
+    ("openpyxl", "openpyxl"),
+    ("docx", "python-docx"),
+    ("pypdf", "pypdf"),
+    ("PyPDF2", "PyPDF2"),
+    ("pdfplumber", "pdfplumber"),
+    ("fitz", "PyMuPDF"),
+    ("reportlab", "reportlab"),
+    ("scipy", "scipy"),
+    ("numpy", "numpy"),
+    ("pandas", "pandas"),
+    ("matplotlib", "matplotlib"),
+    ("PIL", "Pillow"),
+    ("lxml", "lxml"),
+    ("yaml", "pyyaml"),
+    ("geopandas", "geopandas"),
+    ("trimesh", "trimesh"),
+    ("sympy", "sympy"),
+    ("pint", "pint"),
+    ("cv2", "opencv-python"),
+    ("pptx", "python-pptx"),
+]
+installed, missing = [], []
+for mod, label in pkgs:
+  if importlib.util.find_spec(mod) is not None:
+    ver = ""
+    try:
+      ver = f" ({md.version(label)})"
+    except Exception:
+      pass
+    installed.append(f"{label}{ver}")
+  else:
+    missing.append(label)
+
+tools = [
+    "python3", "libreoffice", "soffice", "pdftoppm", "pdftotext", "pdfinfo",
+    "gs", "pandoc", "jq", "rg", "unzip", "zip", "7z", "xelatex", "pdflatex",
+    "convert", "ffmpeg", "octave", "gcc", "node",
+]
+avail_tools = [t for t in tools if shutil.which(t)]
+print(f"Python: {sys.version.split()[0]}")
+print("Installed Python libraries:", ", ".join(installed) if installed else "none")
+print("Missing probed libraries:", ", ".join(missing) if missing else "none")
+print("Available CLI tools:", ", ".join(avail_tools) if avail_tools else "none")
+PYEOF"""
+    try:
+      result = await self.session.exec(script, 20)
+    except Exception as exc:
+      await self.session.log(f"env probe failed: {exc}")
+      return ""
+    if result.get("exit_code") != 0:
+      await self.session.log(
+          f"env probe exited {result.get('exit_code')}: {result.get('output', '')[:300]}"
+      )
+      return ""
+    return (result.get("output") or "").strip()
+
+  async def precheck_deliverables(
+      self, plan: str, summary: str
+  ) -> tuple[str, list[str]]:
+    """Runs deterministic existence, size, and format checks on deliverables.
+
+    Args:
+      plan: Planner output text.
+      summary: Worker summary text.
+
+    Returns:
+      A tuple `(report_text, failures)` where `report_text` is a human-readable
+      summary for `VERIFIER` and `failures` is a list of failure descriptions.
+    """
+    paths = extract_deliverable_paths(plan, summary, self.session.workdir)
+    if not paths:
+      return "No candidate deliverable paths extracted from plan/summary.", []
+
+    encoded = base64.b64encode(json.dumps(paths).encode("utf-8")).decode("ascii")
+    script = f"""python3 - <<'PYEOF'
+import base64, csv, json, os, xml.etree.ElementTree as ET, zipfile
+
+paths = json.loads(base64.b64decode("{encoded}").decode("utf-8"))
+passed, failed = [], []
+
+def opt_import(name):
+  try:
+    return __import__(name)
+  except Exception:
+    return None
+
+openpyxl = opt_import("openpyxl")
+docx = opt_import("docx")
+pypdf = opt_import("pypdf") or opt_import("PyPDF2")
+fitz = opt_import("fitz")
+ifcopenshell = opt_import("ifcopenshell")
+ezdxf = opt_import("ezdxf")
+yaml = opt_import("yaml")
+
+for p in paths:
+  if not os.path.exists(p):
+    failed.append(f"MISSING: {{p}}")
+    continue
+  if not os.path.isfile(p):
+    failed.append(f"NOT A FILE: {{p}}")
+    continue
+  size = os.path.getsize(p)
+  if size <= 0:
+    failed.append(f"EMPTY (0 bytes): {{p}}")
+    continue
+  ext = os.path.splitext(p)[1].lower()
+  try:
+    with open(p, "rb") as fh:
+      head = fh.read(32)
+    if ext in (".json", ".geojson"):
+      with open(p, "r", encoding="utf-8") as fh:
+        json.load(fh)
+    elif ext in (".xlsx", ".xlsm", ".docx", ".pptx", ".zip"):
+      if not head.startswith(b"PK\\x03\\x04") and not head.startswith(b"PK"):
+        raise ValueError("missing ZIP/OOXML magic bytes")
+      with zipfile.ZipFile(p, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+          raise ValueError(f"corrupt zip member: {{bad}}")
+        names = set(zf.namelist())
+      if ext in (".xlsx", ".xlsm"):
+        if "[Content_Types].xml" not in names:
+          raise ValueError("missing [Content_Types].xml in xlsx")
+        if openpyxl is not None:
+          wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
+          _ = wb.sheetnames
+          wb.close()
+      elif ext == ".docx":
+        if "word/document.xml" not in names:
+          raise ValueError("missing word/document.xml in docx")
+        if docx is not None:
+          d = docx.Document(p)
+          _ = len(d.paragraphs)
+      elif ext == ".pptx":
+        if "ppt/presentation.xml" not in names:
+          raise ValueError("missing ppt/presentation.xml in pptx")
+    elif ext == ".pdf":
+      if not head.lstrip().startswith(b"%PDF-"):
+        raise ValueError("missing %PDF- header")
+      if pypdf is not None:
+        r = pypdf.PdfReader(p)
+        if len(r.pages) < 1:
+          raise ValueError("PDF has 0 pages")
+      elif fitz is not None:
+        doc = fitz.open(p)
+        if doc.page_count < 1:
+          raise ValueError("PDF has 0 pages")
+        doc.close()
+    elif ext == ".ifc":
+      if b"ISO-10303-21;" not in head and not head.lstrip(b"\\xef\\xbb\\xbf \\t\\r\\n").startswith(b"ISO-10303-21"):
+        raise ValueError("missing ISO-10303-21 STEP header")
+      if ifcopenshell is not None:
+        model = ifcopenshell.open(p)
+        if len(model) == 0:
+          raise ValueError("empty IFC model")
+    elif ext == ".dxf":
+      if ezdxf is not None:
+        ezdxf.readfile(p)
+      else:
+        with open(p, "r", encoding="utf-8", errors="replace") as fh:
+          txt = fh.read()
+        if "SECTION" not in txt or "EOF" not in txt:
+          raise ValueError("missing SECTION/EOF in DXF")
+    elif ext == ".csv":
+      with open(p, "r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh))
+      if not rows:
+        raise ValueError("CSV has 0 rows")
+    elif ext in (".xml", ".svg"):
+      ET.parse(p)
+    elif ext in (".yaml", ".yml") and yaml is not None:
+      with open(p, "r", encoding="utf-8") as fh:
+        yaml.safe_load(fh)
+    elif ext == ".png":
+      if not head.startswith(b"\\x89PNG\\r\\n\\x1a\\n"):
+        raise ValueError("invalid PNG magic bytes")
+    elif ext in (".jpg", ".jpeg"):
+      if not head.startswith(b"\\xff\\xd8\\xff"):
+        raise ValueError("invalid JPEG magic bytes")
+    elif ext in (".sqlite", ".db"):
+      if not head.startswith(b"SQLite format 3\\x00"):
+        raise ValueError("invalid SQLite header")
+    elif ext == ".py":
+      with open(p, "r", encoding="utf-8") as fh:
+        compile(fh.read(), p, "exec")
+    passed.append(f"OK: {{p}} ({{size}} bytes)")
+  except Exception as exc:
+    failed.append(f"INVALID FORMAT ({{p}}): {{exc}}")
+
+print(json.dumps({{"passed": passed, "failed": failed}}))
+PYEOF"""
+    try:
+      result = await self.session.exec(script, 30)
+    except Exception as exc:
+      return f"Pre-check execution failed: {exc}", []
+    if result.get("exit_code") != 0:
+      out = (result.get("output") or "").strip()[:500]
+      return f"Pre-check script exited {result.get('exit_code')}: {out}", []
+    try:
+      data = json.loads((result.get("output") or "").strip().splitlines()[-1])
+      passed = data.get("passed", [])
+      failed = data.get("failed", [])
+    except Exception as exc:
+      return f"Pre-check output parse error: {exc}", []
+    lines = []
+    if failed:
+      lines.append("FAILED CHECKS:")
+      lines.extend(f"- {item}" for item in failed)
+    if passed:
+      lines.append("PASSED CHECKS:")
+      lines.extend(f"- {item}" for item in passed)
+    return "\n".join(lines) or "No deliverable checks produced.", failed
+
   async def run(self) -> str:
     """Runs the 3-stage plan, work, and verify-fix loop for the task.
 
@@ -874,6 +1157,10 @@ class Agent:
     ]
     task = self.session.instruction
     minutes = int(total / 60) if total else "unlimited"
+    env_info = await self.probe_environment()
+    if env_info:
+      await self.session.log(f"env: {env_info[:600]}")
+    env_section = f"\n\n## Container Environment\n{env_info}" if env_info else ""
 
     plan = ""
     if total is None or total >= 300:
@@ -882,14 +1169,16 @@ class Agent:
               "role": "system",
               "content": PLANNER.format(workdir=self.session.workdir, mcp=mcp),
           },
-          {"role": "user", "content": task},
+          {"role": "user", "content": f"{task}{env_section}"},
       ]
       plan = await self.run_loop(
           plan_msgs, read_only, until(1.0 - PLAN_SHARE), final=False
       )
       await self.session.log(f"plan: {plan[:1000]}")
 
-    worker_prompt = f"{task}\n\n## Plan\n{plan}" if plan else task
+    worker_prompt = f"{task}{env_section}"
+    if plan:
+      worker_prompt = f"{worker_prompt}\n\n## Plan\n{plan}"
     work_msgs = [
         {
             "role": "system",
@@ -910,9 +1199,14 @@ class Agent:
       verify_margin = until(CHECK_SHARE / 2)
       if not time_for(verify_margin):
         break
+      precheck_report, precheck_failures = await self.precheck_deliverables(
+          plan, summary
+      )
+      await self.session.log(f"precheck: {precheck_report[:800]}")
       review = (
           f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
-          f" summary\n{summary}"
+          f" summary\n{summary}\n\n## Deterministic Deliverable Pre-Check\n"
+          f"{precheck_report}"
       )
       verify_msgs = [
           {
@@ -926,7 +1220,12 @@ class Agent:
       )
       await self.session.log(f"verifier: {verdict[:1000]}")
       if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
-        break
+        if not precheck_failures:
+          break
+        verdict = (
+            "Deterministic deliverable pre-check failed:\n"
+            + "\n".join(f"- {f}" for f in precheck_failures)
+        )
       fix_margin = (
           min(FINISH_MARGIN_SEC, max(total, 0) / 4)
           if total is not None
