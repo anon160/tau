@@ -1,0 +1,11 @@
+name: my-harness
+model_api: openai-compatible/nvidia/nemotron-3-ultra-550b-a55b:free
+model_base_url: https://openrouter.ai/api/v1
+# To switch to a Google-sponsored model for submission, replace model_api with
+# google-cloud/<id> (see ple/docs/models.md) and remove model_base_url.
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  COMPACT_AT_TOKENS: "90000"
