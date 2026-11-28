@@ -376,15 +376,17 @@ def unique_name(name: str, taken: Any) -> str:
 
 
 def visible(text: str) -> str:
-  """Strips `<think>...</think>` reasoning blocks from `text`.
+  """Strips `<think>...</think>` and `<thought>...</thought>` blocks from `text`.
 
   Args:
     text: Assistant response content string.
 
   Returns:
-    The trimmed response text with inline `<think>` blocks removed.
+    The trimmed response text with inline reasoning blocks removed.
   """
-  return re.sub(r"<think>.*?(</think>|$)", "", text or "", flags=re.S).strip()
+  return re.sub(
+      r"<(think|thought)>.*?(</\1>|$)", "", text or "", flags=re.S
+  ).strip()
 
 
 def extra_fields(part: Any, known: set[str]) -> dict[str, Any]:
@@ -1592,7 +1594,16 @@ PYEOF"""
       try:
         reply = await self.stream(self.messages, tool_choice, reserve, head)
         if reply.finish is None:
-          raise StreamCut("the stream ended without a finish reason")
+          calls_ok = bool(reply.calls) and all(
+              not isinstance(parse_arguments(dict(c)), str)
+              for c in reply.calls.values()
+          )
+          if calls_ok:
+            reply.finish = "tool_calls"
+          elif visible(reply.text):
+            reply.finish = "stop"
+          else:
+            raise StreamCut("the stream ended without a finish reason")
         await self.record(reply)
         return reply
       except openai.APIStatusError as exc:
