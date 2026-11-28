@@ -1,6 +1,5 @@
 name: my-harness
-model_api: openai-compatible/nvidia/nemotron-3-ultra-550b-a55b:free
-model_base_url: https://openrouter.ai/api/v1
+model_api: gemini/gemma-4-26b-a4b-it
 # To switch to a Google-sponsored model for submission, replace model_api with
 # google-cloud/<id> (see ple/docs/models.md) and remove model_base_url.
 install: >-
