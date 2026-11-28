@@ -141,17 +141,24 @@ client = openai.AsyncOpenAI(
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container. Your tools act \
 inside it: bash (starts in {workdir}) and read_file. The container has no internet access.{mcp}
 
-Inspect the task's files (drawings, specs, spreadsheets, scripts, geotech/CAD data) with your tools, but do NOT create \
-or modify any file. Start by scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, \
-or errata documents so that newer revisions/addenda explicitly supersede base specifications or drawings. Then reply \
-with a concise, actionable plan covering:
+A file inventory (flagging addenda/RFIs/bulletins/revisions/specs) and `/tmp/ple_extract.py` are available in the \
+container. Use `python3 /tmp/ple_extract.py --extract <file>` to inspect PDF, DOCX, XLSX, IFC, DXF, and text files \
+cleanly. Inspect the task's files with your tools, but do NOT create or modify any project file in {workdir}. Start by \
+scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, or errata documents so that \
+newer revisions/addenda explicitly supersede base specifications or drawings.
+
+Before giving your final plan, write an executable acceptance-test script `/tmp/verify_spec.py` (using bash) that \
+encodes every required deliverable path/format and every checkable spec constraint, unit, threshold, or ratio from the \
+governing documents, exiting 0 only when all checks pass and non-zero with clear diagnostics otherwise.
+
+Then reply with a concise, actionable plan covering:
 1. Governing documents and revision/addendum precedence (explicitly listing any addenda, RFIs, bulletins, or revised \
 drawings/specs that supersede earlier/base documents).
 2. Every required deliverable with its exact path, filename, and format.
 3. Key engineering data, units (e.g. kV/V, psf/psi/kips, metric/imperial), and constraints from the governing files.
 4. The calculation/generation method (always compute with Python using the available libraries/CLI tools in the \
 container, and produce real binary/office/IFC/CAD files with code).
-5. Concrete verification checks for each deliverable."""
+5. Concrete verification checks (including `/tmp/verify_spec.py`) for each deliverable."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
 starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
@@ -160,6 +167,8 @@ A plan for the task follows the instruction; use it, and correct it where the fi
 How to work:
 - Work in small, verified steps. Compute numbers with Python rather than by hand, and double-check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
+- If `/tmp/verify_spec.py` exists, run `python3 /tmp/verify_spec.py` as your acceptance test and fix any failures before \
+finishing; do NOT weaken or delete `/tmp/verify_spec.py`.
 - Write each deliverable exactly where, under the exact name, and in the format the task asks for. Write it early, then \
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ifc, zip, ...) with code, such as python3 and the libraries in the \
@@ -174,11 +183,13 @@ VERIFIER = """You are an independent engineering verifier checking a colleague's
 act inside it: bash (starts in {workdir}) and read_file. Do NOT create or modify any file.{mcp}
 
 You are given the task, the plan, the engineer's summary, and any deterministic deliverable pre-check results. Open \
-every deliverable at its exact required path and verify:
+every deliverable at its exact required path (you may use `python3 /tmp/ple_extract.py --extract <file>`) and verify:
 1. Path, filename, and real file format (e.g. valid xlsx/docx/pdf/ifc/zip, not plain text or empty). Any failure in \
 the deterministic pre-check must be investigated and included as a gap unless proven false.
-2. Completeness against every requirement in the task (including governing revisions/addenda).
-3. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
+2. If `/tmp/verify_spec.py` exists, run `python3 /tmp/verify_spec.py` and audit `/tmp/verify_spec.py` against the raw \
+spec and addenda to ensure it faithfully checks all governing constraints.
+3. Completeness against every requirement in the task (including governing revisions/addenda).
+4. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
 
 If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, \
 actionable gaps to fix."""
@@ -832,8 +843,8 @@ DELIVERABLE_EXTS = (
     "parquet|sqlite|db|pptx|odt|ods"
 )
 DELIVERABLE_PATH_RE = re.compile(
-    rf"(?<![A-Za-z0-9_/:.-])((?:/|\./|\.\./|[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:{DELIVERABLE_EXTS}))(?![A-Za-z0-9_.-])",
-    re.I,
+    rf"(?:^|(?<=[\s`\"'(\[=,:]))((?:\./|\.\./|/|[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.(?:{DELIVERABLE_EXTS}))(?![A-Za-z0-9_.-])",
+    re.I | re.M,
 )
 
 
@@ -856,7 +867,7 @@ def extract_deliverable_paths(
     if not text:
       continue
     for match in DELIVERABLE_PATH_RE.finditer(text):
-      raw = match.group(1).strip("`'\".,;:()[]{}")
+      raw = match.group(1).lstrip("`'\"(:[{").rstrip("`'\".,;:)]}")
       if not raw or raw.startswith("//") or "://" in text[max(0, match.start() - 8):match.start() + 3]:
         continue
       norm = (
@@ -1134,6 +1145,59 @@ PYEOF"""
       lines.extend(f"- {item}" for item in passed)
     return "\n".join(lines) or "No deliverable checks produced.", failed
 
+  async def install_and_inventory(self) -> str:
+    """Installs `/tmp/ple_extract.py` in the container and runs `--inventory`.
+
+    Returns:
+      The inventory output string, or an empty string if unavailable/failed.
+    """
+    extractor_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "ple_extract.py"
+    )
+    if not os.path.isfile(extractor_path):
+      return ""
+    with open(extractor_path, "rb") as fh:
+      encoded = base64.b64encode(fh.read()).decode("ascii")
+    cmd = (
+        "python3 - <<'PYEOF'\n"
+        "import base64\n"
+        f"open('/tmp/ple_extract.py', 'wb').write(base64.b64decode('{encoded}'))\n"
+        "PYEOF\n"
+        f"python3 /tmp/ple_extract.py --inventory {json.dumps(self.session.workdir)}"
+    )
+    try:
+      result = await self.session.exec(cmd, 30)
+    except Exception as exc:
+      await self.session.log(f"inventory failed: {exc}")
+      return ""
+    if result.get("exit_code") != 0:
+      await self.session.log(
+          f"inventory exited {result.get('exit_code')}: {result.get('output', '')[:300]}"
+      )
+      return ""
+    return (result.get("output") or "").strip()
+
+  async def check_verify_spec_syntax(self) -> str:
+    """Syntax-checks `/tmp/verify_spec.py` if `PLANNER` created it.
+
+    Returns:
+      A diagnostic note if `/tmp/verify_spec.py` has a syntax error, else `""`.
+    """
+    cmd = (
+        "if [ -f /tmp/verify_spec.py ]; then "
+        "python3 -m py_compile /tmp/verify_spec.py && echo SYNTAX_OK; "
+        "else echo MISSING; fi"
+    )
+    try:
+      result = await self.session.exec(cmd, 15)
+    except Exception as exc:
+      return f"Could not syntax-check /tmp/verify_spec.py: {exc}"
+    out = (result.get("output") or "").strip()
+    if result.get("exit_code") != 0:
+      return f"/tmp/verify_spec.py syntax check failed:\n{out}"
+    await self.session.log(f"verify_spec precheck: {out}")
+    return ""
+
   async def run(self) -> str:
     """Runs the 3-stage plan, work, and verify-fix loop for the task.
 
@@ -1162,23 +1226,38 @@ PYEOF"""
       await self.session.log(f"env: {env_info[:600]}")
     env_section = f"\n\n## Container Environment\n{env_info}" if env_info else ""
 
+    inventory_info = await self.install_and_inventory()
+    if inventory_info:
+      await self.session.log(f"inventory: {inventory_info[:600]}")
+    inv_section = (
+        f"\n\n## File Inventory & Revision Flags\n{clip(inventory_info, 12000)}"
+        if inventory_info
+        else ""
+    )
+
     plan = ""
+    spec_note = ""
     if total is None or total >= 300:
       plan_msgs = [
           {
               "role": "system",
               "content": PLANNER.format(workdir=self.session.workdir, mcp=mcp),
           },
-          {"role": "user", "content": f"{task}{env_section}"},
+          {"role": "user", "content": f"{task}{env_section}{inv_section}"},
       ]
       plan = await self.run_loop(
           plan_msgs, read_only, until(1.0 - PLAN_SHARE), final=False
       )
       await self.session.log(f"plan: {plan[:1000]}")
+      spec_note = await self.check_verify_spec_syntax()
+      if spec_note:
+        await self.session.log(spec_note[:500])
 
     worker_prompt = f"{task}{env_section}"
     if plan:
       worker_prompt = f"{worker_prompt}\n\n## Plan\n{plan}"
+    if spec_note:
+      worker_prompt = f"{worker_prompt}\n\n## Spec Script Note\n{spec_note}"
     work_msgs = [
         {
             "role": "system",
