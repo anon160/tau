@@ -39,6 +39,7 @@ import types
 from typing import Any
 
 import openai
+import spec_constraints
 import taskbridge
 
 MODEL = os.environ.get("MODEL_NAME", "")
@@ -147,9 +148,10 @@ cleanly. Inspect the task's files with your tools, but do NOT create or modify a
 scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, or errata documents so that \
 newer revisions/addenda explicitly supersede base specifications or drawings.
 
-Before giving your final plan, write an executable acceptance-test script `/tmp/verify_spec.py` (using bash) that \
-encodes every required deliverable path/format and every checkable spec constraint, unit, threshold, or ratio from the \
-governing documents, exiting 0 only when all checks pass and non-zero with clear diagnostics otherwise.
+Before giving your final plan, write `/tmp/spec_constraints.json` (using bash, without modifying {workdir}) as a JSON object: \
+`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>"}}]}}` \
+encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. The harness will \
+normalize units, generate `/tmp/verify_spec.py`, freeze its SHA-256 hash, and enforce it deterministically.
 
 Then reply with a concise, actionable plan covering:
 1. Governing documents and revision/addendum precedence (explicitly listing any addenda, RFIs, bulletins, or revised \
@@ -167,8 +169,9 @@ A plan for the task follows the instruction; use it, and correct it where the fi
 How to work:
 - Work in small, verified steps. Compute numbers with Python rather than by hand, and double-check units.
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- If `/tmp/verify_spec.py` exists, run `python3 /tmp/verify_spec.py` as your acceptance test and fix any failures before \
-finishing; do NOT weaken or delete `/tmp/verify_spec.py`.
+- When `/tmp/verify_spec.py` is present (read-only and SHA-256 verified), write computed deliverable metrics to \
+`/tmp/deliverable_metrics.json` (`{{"<applies_to>": {{"value": <number>, "unit": "<unit>"}}}}`) and run `python3 /tmp/verify_spec.py` \
+as your mandatory acceptance test; do NOT modify or delete `/tmp/verify_spec.py`.
 - Write each deliverable exactly where, under the exact name, and in the format the task asks for. Write it early, then \
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ifc, zip, ...) with code, such as python3 and the libraries in the \
@@ -916,6 +919,10 @@ class Agent:
     # whether calls go to the Responses API rather than Chat Completions
     self.responses = MODEL.lower().startswith(RESPONSES_MODELS)
     self.finish_margin = FINISH_MARGIN_SEC
+    self.verify_spec_sha256: str = ""
+    self.verify_spec_bytes: bytes = b""
+    self.spec_constraints: list[spec_constraints.Constraint] = []
+    self.spec_gate_error: str = ""
 
   async def probe_environment(self) -> str:
     """Probes installed Python libraries and CLI tools in the task container.
@@ -1145,6 +1152,11 @@ PYEOF"""
     if passed:
       lines.append("PASSED CHECKS:")
       lines.extend(f"- {item}" for item in passed)
+
+    spec_report, spec_failures = await self.run_verify_spec_gate()
+    if spec_report:
+      lines.append(spec_report)
+    failed.extend(spec_failures)
     return "\n".join(lines) or "No deliverable checks produced.", failed
 
   async def install_and_inventory(self) -> str:
@@ -1179,26 +1191,176 @@ PYEOF"""
       return ""
     return (result.get("output") or "").strip()
 
-  async def check_verify_spec_syntax(self) -> str:
-    """Syntax-checks `/tmp/verify_spec.py` if `PLANNER` created it.
+  async def build_and_freeze_spec_suite(self, task: str, plan: str) -> str:
+    """Builds, audits, uploads, and SHA-256-freezes `/tmp/verify_spec.py`.
+
+    Combines `/tmp/spec_constraints.json` (if written by `PLANNER`) with
+    deterministic constraint extraction from `task` and `plan`, normalizes
+    units via Pint, verifies 100% clause coverage, writes `/tmp/verify_spec.py`
+    read-only (`0444`), and records its SHA-256 digest in memory.
 
     Returns:
-      A diagnostic note if `/tmp/verify_spec.py` has a syntax error, else `""`.
+      A diagnostic note for `WORKER` / logs.
     """
-    cmd = (
-        "if [ -f /tmp/verify_spec.py ]; then "
-        "python3 -m py_compile /tmp/verify_spec.py && echo SYNTAX_OK; "
-        "else echo MISSING; fi"
+    raw_json = ""
+    try:
+      res = await self.session.exec(
+          "if [ -f /tmp/spec_constraints.json ]; then cat /tmp/spec_constraints.json; fi",
+          15,
+      )
+      if res.get("exit_code") == 0:
+        raw_json = (res.get("output") or "").strip()
+    except Exception as exc:
+      await self.session.log(f"spec_constraints read failed: {exc}")
+
+    det_constraints = spec_constraints.parse_constraints_from_text(
+        f"{task}\n{plan}", source_doc="task_and_plan"
     )
     try:
-      result = await self.session.exec(cmd, 15)
+      constraints = spec_constraints.load_and_merge_constraints(
+          raw_json, deterministic=det_constraints
+      )
     except Exception as exc:
-      return f"Could not syntax-check /tmp/verify_spec.py: {exc}"
-    out = (result.get("output") or "").strip()
-    if result.get("exit_code") != 0:
-      return f"/tmp/verify_spec.py syntax check failed:\n{out}"
-    await self.session.log(f"verify_spec precheck: {out}")
-    return ""
+      self.spec_gate_error = f"Invalid /tmp/spec_constraints.json: {exc}"
+      constraints = det_constraints
+
+    deliverables = extract_deliverable_paths(plan, "", self.session.workdir)
+    if raw_json:
+      try:
+        parsed_meta = json.loads(raw_json)
+        if isinstance(parsed_meta, dict) and isinstance(
+            parsed_meta.get("deliverables"), list
+        ):
+          for d in parsed_meta["deliverables"]:
+            p = str(d).strip()
+            if p and not p.startswith("/"):
+              p = posixpath.normpath(posixpath.join(self.session.workdir, p))
+            if p and p not in deliverables:
+              deliverables.append(p)
+      except Exception:
+        pass
+
+    if not constraints:
+      self.spec_gate_error = (
+          "MISSING SPEC SUITE: no structured constraints in /tmp/spec_constraints.json "
+          "or extracted from task/plan."
+      )
+      await self.session.log(f"verify_spec gate: {self.spec_gate_error}")
+      return self.spec_gate_error
+
+    script_text = spec_constraints.generate_verify_script(
+        constraints, deliverables
+    )
+    ok, issues = spec_constraints.audit_spec_coverage(constraints, script_text)
+    if not ok:
+      self.spec_gate_error = "Spec coverage audit failed: " + "; ".join(issues)
+      await self.session.log(f"verify_spec gate: {self.spec_gate_error}")
+      return self.spec_gate_error
+
+    self.spec_constraints = constraints
+    self.verify_spec_bytes = script_text.encode("utf-8")
+    self.verify_spec_sha256 = spec_constraints.sha256_bytes(
+        self.verify_spec_bytes
+    )
+    self.spec_gate_error = ""
+
+    encoded = base64.b64encode(self.verify_spec_bytes).decode("ascii")
+    cmd = (
+        "chmod 0644 /tmp/verify_spec.py 2>/dev/null || true\n"
+        "python3 - <<'PYEOF'\n"
+        "import base64\n"
+        f"open('/tmp/verify_spec.py', 'wb').write(base64.b64decode('{encoded}'))\n"
+        "PYEOF\n"
+        "python3 -m py_compile /tmp/verify_spec.py && "
+        "chmod 0444 /tmp/verify_spec.py && "
+        "chmod 0444 /tmp/spec_constraints.json 2>/dev/null || true"
+    )
+    try:
+      up = await self.session.exec(cmd, 20)
+      if up.get("exit_code") != 0:
+        self.spec_gate_error = (
+            f"Failed to install /tmp/verify_spec.py: {(up.get('output') or '')[:300]}"
+        )
+        return self.spec_gate_error
+    except Exception as exc:
+      self.spec_gate_error = f"Failed to install /tmp/verify_spec.py: {exc}"
+      return self.spec_gate_error
+
+    note = (
+        f"/tmp/verify_spec.py generated and locked (sha256={self.verify_spec_sha256[:12]}, "
+        f"{len(constraints)} constraint(s), {len(deliverables)} deliverable(s))."
+    )
+    await self.session.log(f"verify_spec gate: {note}")
+    return note
+
+  async def run_verify_spec_gate(self) -> tuple[str, list[str]]:
+    """Verifies `/tmp/verify_spec.py` SHA-256 integrity and executes it."""
+    if not self.verify_spec_sha256:
+      if self.spec_gate_error:
+        return f"SPEC GATE FAILED:\n- {self.spec_gate_error}", [
+            self.spec_gate_error
+        ]
+      return "", []
+
+    cmd = (
+        "python3 - <<'PYEOF'\n"
+        "import hashlib, json, os, subprocess\n"
+        "p = '/tmp/verify_spec.py'\n"
+        "if not os.path.isfile(p):\n"
+        "  print(json.dumps({'status': 'MISSING'}))\n"
+        "else:\n"
+        "  digest = hashlib.sha256(open(p, 'rb').read()).hexdigest()\n"
+        f"  if digest != {self.verify_spec_sha256!r}:\n"
+        "    print(json.dumps({'status': 'TAMPERED', 'digest': digest}))\n"
+        "  else:\n"
+        "    r = subprocess.run(['python3', p], capture_output=True, text=True, timeout=60)\n"
+        "    print(json.dumps({'status': 'RAN', 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr}))\n"
+        "PYEOF"
+    )
+    try:
+      res = await self.session.exec(cmd, 75)
+    except Exception as exc:
+      err = f"Spec verification execution failed: {exc}"
+      return f"SPEC GATE FAILED:\n- {err}", [err]
+
+    if res.get("exit_code") != 0:
+      err = f"Spec verification runner exited {res.get('exit_code')}: {(res.get('output') or '')[:300]}"
+      return f"SPEC GATE FAILED:\n- {err}", [err]
+
+    try:
+      payload = json.loads((res.get("output") or "").strip().splitlines()[-1])
+    except Exception as exc:
+      err = f"Spec verification output parse error: {exc}"
+      return f"SPEC GATE FAILED:\n- {err}", [err]
+
+    status = payload.get("status")
+    if status == "MISSING":
+      err = "INTEGRITY FAILURE: /tmp/verify_spec.py was deleted."
+      return f"SPEC GATE FAILED:\n- {err}", [err]
+    if status == "TAMPERED":
+      err = (
+          f"INTEGRITY FAILURE: /tmp/verify_spec.py SHA-256 mismatch "
+          f"(expected {self.verify_spec_sha256[:12]}, got {str(payload.get('digest'))[:12]})."
+      )
+      return f"SPEC GATE FAILED:\n- {err}", [err]
+
+    rc = payload.get("rc")
+    stdout = (payload.get("stdout") or "").strip()
+    stderr = (payload.get("stderr") or "").strip()
+    if rc == 0:
+      return f"SPEC GATE PASSED (sha256={self.verify_spec_sha256[:12]}): {stdout}", []
+
+    failures: list[str] = []
+    try:
+      parsed = json.loads(stdout.splitlines()[-1]) if stdout else {}
+      failures = [str(e) for e in parsed.get("errors", []) if e]
+    except Exception:
+      pass
+    if not failures:
+      failures = [
+          f"/tmp/verify_spec.py exited {rc}: {(stdout or stderr)[:400]}"
+      ]
+    return "SPEC GATE FAILED:\n" + "\n".join(f"- {f}" for f in failures), failures
 
   async def run(self) -> str:
     """Runs the 3-stage plan, work, and verify-fix loop for the task.
@@ -1251,9 +1413,7 @@ PYEOF"""
           plan_msgs, read_only, until(1.0 - PLAN_SHARE), final=False
       )
       await self.session.log(f"plan: {plan[:1000]}")
-      spec_note = await self.check_verify_spec_syntax()
-      if spec_note:
-        await self.session.log(spec_note[:500])
+    spec_note = await self.build_and_freeze_spec_suite(task, plan)
 
     worker_prompt = f"{task}{env_section}"
     if plan:
