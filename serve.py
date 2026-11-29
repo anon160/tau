@@ -145,11 +145,13 @@ client = openai.AsyncOpenAI(
 )
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container. Your tools act \
-inside it: bash (starts in {workdir}) and read_file. The container has no internet access.{mcp}
+inside it: bash (starts in {workdir}), read_file, and view_image (for .png/.jpg drawings and diagrams). The container has no internet access.{mcp}
 
 A file inventory (flagging addenda/RFIs/bulletins/revisions/specs) and `/tmp/ple_extract.py` are available in the \
 container. Use `python3 /tmp/ple_extract.py --extract <file>` to inspect PDF, DOCX, XLSX, IFC, DXF, and text files \
-cleanly. Inspect the task's files with your tools, but do NOT create or modify any project file in {workdir}. Start by \
+cleanly, and `view_image` to inspect PNG/JPG engineering drawings directly instead of decoding pixels in Python. \
+Inspect the task's files with your tools, but do NOT create or modify any project file in {workdir} and do NOT write \
+implementation scripts or `output/` deliverables (leave all coding and file generation to the engineer). Start by \
 scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, or errata documents so that \
 newer revisions/addenda explicitly supersede base specifications or drawings.
 
@@ -160,7 +162,7 @@ normalize units, generate `/tmp/verify_spec.py`, freeze its SHA-256 hash, and en
 `applies_to` must be a short machine-safe key (e.g. `concrete_compressive_strength`) and must be the exact key the \
 worker reports in `/tmp/deliverable_metrics.json`; include every constraint you want enforced.
 
-Then reply with a concise, actionable plan covering:
+Then reply immediately with a concise, actionable plan (keep planning brief — you have at most 10 turns) covering:
 1. Governing documents and revision/addendum precedence (explicitly listing any addenda, RFIs, bulletins, or revised \
 drawings/specs that supersede earlier/base documents).
 2. Every required deliverable with its exact path, filename, and format.
@@ -269,6 +271,13 @@ TOOLS = [
     tool(
         "read_file",
         "Read a text file from the task container.",
+        ["path"],
+        path={"type": "string"},
+    ),
+    tool(
+        "view_image",
+        "Inspect a PNG/JPG/WEBP/GIF image file visually (for engineering"
+        " drawings, diagrams, schedules, and plots).",
         ["path"],
         path={"type": "string"},
     ),
@@ -934,6 +943,7 @@ class Agent:
     self.verify_spec_bytes: bytes = b""
     self.spec_gate_error: str = ""
     self.spec_prompt: str = ""
+    self.pending_images: list[tuple[str, str, str]] = []
 
   async def probe_environment(self) -> str:
     """Probes installed Python libraries and CLI tools in the task container.
@@ -1483,7 +1493,7 @@ PYEOF"""
     read_only = [
         t
         for t in self.tools
-        if t["function"]["name"] in ("bash", "read_file", "mcp_find")
+        if t["function"]["name"] in ("bash", "read_file", "view_image", "mcp_find")
     ]
     task = self.session.instruction
     minutes = int(total / 60) if total else "unlimited"
@@ -1512,8 +1522,14 @@ PYEOF"""
           {"role": "user", "content": f"{task}{env_section}{inv_section}"},
       ]
       _tok_before_plan = self.prompt_tokens
+      plan_deadline = min(300.0, total * PLAN_SHARE) if total is not None else None
+      plan_margin = (
+          (total - plan_deadline)
+          if (total is not None and plan_deadline is not None)
+          else until(1.0 - PLAN_SHARE)
+      )
       plan = await self.run_loop(
-          plan_msgs, read_only, until(1.0 - PLAN_SHARE), final=False
+          plan_msgs, read_only, plan_margin, final=False, max_turns=10
       )
       await self.session.log(
           f"[TOKENS:PLAN] prompt_tokens_after={self.prompt_tokens}"
@@ -1649,6 +1665,7 @@ PYEOF"""
       tools: list[dict[str, Any]],
       finish_margin: float,
       final: bool = True,
+      max_turns: int | None = None,
   ) -> str:
     """Runs a tool-calling loop on `messages` until completion or `finish_margin`.
 
@@ -1657,6 +1674,7 @@ PYEOF"""
       tools: OpenAI tool definitions available to this step.
       finish_margin: Remaining task seconds at which this step wraps up.
       final: Whether text replies update `session.final_message`.
+      max_turns: Optional hard cap on model turns in this step.
 
     Returns:
       The final text response produced by this step.
@@ -1664,13 +1682,19 @@ PYEOF"""
     self.messages = messages
     self.active_tools = tools
     self.finish_margin = finish_margin
+    self.pending_images.clear()
     self.prompt_tokens = self.estimate_prompt_tokens()
     # head: the text of an answer cut off at the output limit
-    nudges, head = 0, ""
+    nudges, head, turns = 0, "", 0
     while True:
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up for this step.", final=final)
+      if max_turns is not None and turns >= max_turns:
+        return await self.finish(
+            f"Step turn limit ({max_turns}) reached.", final=final
+        )
+      turns += 1
       try:
         reply = await self.complete(head=head if final else None)
       except OutOfTime:
@@ -1731,6 +1755,17 @@ PYEOF"""
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      if self.pending_images:
+        img_parts: list[dict[str, Any]] = [
+            {"type": "text", "text": "Attached image(s) from view_image:"}
+        ]
+        for img_path, mime, b64 in self.pending_images:
+          img_parts.append({"type": "text", "text": f"Image: {img_path}"})
+          img_parts.append(
+              {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+          )
+        self.messages.append({"role": "user", "content": img_parts})
+        self.pending_images.clear()
       left = self.session.time_left()
       if left is not None:
         step_left = max(0, int((left - self.finish_margin) // 60))
@@ -2131,17 +2166,28 @@ PYEOF"""
 
     Skips `output_items`, which repeat a Responses API turn's text and calls
     plus encrypted reasoning whose length does not track its token count.
+    Counts `image_url` blocks as ~1024 tokens instead of raw base64 length.
 
     Returns:
       Estimated number of tokens in `self.messages`.
     """
-    return (
-        sum(
-            len(json.dumps({k: v for k, v in m.items() if k != "output_items"}))
-            for m in self.messages
+    chars = 0
+    image_tokens = 0
+    for m in self.messages:
+      content = m.get("content")
+      if isinstance(content, list):
+        rest = {k: v for k, v in m.items() if k not in ("output_items", "content")}
+        chars += len(json.dumps(rest))
+        for part in content:
+          if isinstance(part, dict) and part.get("type") == "image_url":
+            image_tokens += 1024
+          else:
+            chars += len(json.dumps(part))
+      else:
+        chars += len(
+            json.dumps({k: v for k, v in m.items() if k != "output_items"})
         )
-        // 4
-    )
+    return chars // 4 + image_tokens
 
   async def stream(
       self,
@@ -2357,6 +2403,7 @@ PYEOF"""
       handler = {
           "bash": self.bash,
           "read_file": self.read_file,
+          "view_image": self.view_image,
           "write_file": self.write_file,
           "edit_file": self.edit_file,
       }.get(name)
@@ -2422,15 +2469,57 @@ PYEOF"""
       path: File path inside the task container.
 
     Returns:
-      Decoded file contents, or a notice if the file is binary or empty.
+      Decoded file contents, or a notice if the file is binary, an image, or empty.
     """
     data = await self.session.read_file(self.path(path))
+    lower = path.lower()
+    if lower.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+      return (
+          f"{path} is an image file ({len(data)} bytes); call"
+          f" view_image(path={path!r}) to inspect it visually."
+      )
     if b"\0" in data[:8192]:
       return (
           f"{path} is a binary file ({len(data)} bytes); inspect it with bash"
           " (python3, unzip -l, ...)"
       )
     return data.decode("utf-8", "replace") or "(empty file)"
+
+  async def view_image(self, path: str) -> str:
+    """Queues an image file from the task container for visual inspection.
+
+    Args:
+      path: Image file path inside the task container.
+
+    Returns:
+      A status string confirming the image was queued or explaining why not.
+    """
+    ext_mime = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }
+    lower = path.lower()
+    mime = next((m for ext, m in ext_mime.items() if lower.endswith(ext)), None)
+    if mime is None:
+      return (
+          f"error: {path} does not have a supported image extension"
+          " (.png, .jpg, .jpeg, .webp, .gif)"
+      )
+    data = await self.session.read_file(self.path(path))
+    if not data:
+      return f"error: {path} is empty"
+    max_bytes = 6 * 1024 * 1024
+    if len(data) > max_bytes:
+      return (
+          f"error: {path} is {len(data)} bytes (limit {max_bytes} bytes); crop"
+          " or downscale it first with python3"
+      )
+    b64 = base64.b64encode(data).decode("ascii")
+    self.pending_images.append((path, mime, b64))
+    return f"Loaded {path} ({len(data)} bytes, {mime}) for visual inspection."
 
   async def write_file(
       self, path: str, content: str, append: bool = False
@@ -2508,6 +2597,31 @@ PYEOF"""
       `True` if any tool results were truncated or turns were summarized.
     """
     unread = {id(m) for m in self.unread()}
+    # Drop old base64 image payloads first (keep at most the newest 2 image turns)
+    img_msgs = [
+        (n, m)
+        for n, m in enumerate(self.messages)
+        if isinstance(m.get("content"), list)
+        and any(
+            isinstance(p, dict) and p.get("type") == "image_url"
+            for p in m["content"]
+        )
+    ]
+    img_cuts = 0
+    for _, m in img_msgs if force else img_msgs[:-2]:
+      labels = [
+          p.get("text", "")
+          for p in m["content"]
+          if isinstance(p, dict) and p.get("type") == "text"
+      ]
+      m["content"] = (
+          "[previous image(s) removed to save context: "
+          + "; ".join(labels)
+          + "]"
+      )
+      img_cuts += 1
+    if img_cuts:
+      await self.session.log(f"context: pruned {img_cuts} old image turn(s)")
     results = [
         (n, m) for n, m in enumerate(self.messages) if m["role"] == "tool"
     ]
