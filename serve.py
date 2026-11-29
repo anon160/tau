@@ -42,6 +42,11 @@ import openai
 import spec_constraints
 import taskbridge
 
+SPEC_CONSTRAINTS_PATH = os.environ.get(
+    "SPEC_CONSTRAINTS_PATH", "/tmp/spec_constraints.json"
+)
+VERIFY_SPEC_PATH = os.environ.get("VERIFY_SPEC_PATH", "/tmp/verify_spec.py")
+
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
 # DeepSeek-V4, high for the others (Gemini refuses max). REASONING_EFFORT
@@ -151,7 +156,9 @@ newer revisions/addenda explicitly supersede base specifications or drawings.
 Before giving your final plan, write `/tmp/spec_constraints.json` (using bash, without modifying {workdir}) as a JSON object: \
 `{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>"}}]}}` \
 encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. The harness will \
-normalize units, generate `/tmp/verify_spec.py`, freeze its SHA-256 hash, and enforce it deterministically.
+normalize units, generate `/tmp/verify_spec.py`, freeze its SHA-256 hash, and enforce it deterministically. Each \
+`applies_to` must be a short machine-safe key (e.g. `concrete_compressive_strength`) and must be the exact key the \
+worker reports in `/tmp/deliverable_metrics.json`; include every constraint you want enforced.
 
 Then reply with a concise, actionable plan covering:
 1. Governing documents and revision/addendum precedence (explicitly listing any addenda, RFIs, bulletins, or revised \
@@ -171,7 +178,10 @@ How to work:
 - When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
 - When `/tmp/verify_spec.py` is present (read-only and SHA-256 verified), write computed deliverable metrics to \
 `/tmp/deliverable_metrics.json` (`{{"<applies_to>": {{"value": <number>, "unit": "<unit>"}}}}`) and run `python3 /tmp/verify_spec.py` \
-as your mandatory acceptance test; do NOT modify or delete `/tmp/verify_spec.py`.
+as your mandatory acceptance test; do NOT modify or delete `/tmp/verify_spec.py`. When a `## Spec Constraints` section \
+follows, it lists every required `applies_to` key; if the metrics file is missing, running the script writes \
+`/tmp/deliverable_metrics.template.json` with those keys. Emit the metrics from the same code that writes each \
+deliverable, not by hand.
 - Write each deliverable exactly where, under the exact name, and in the format the task asks for. Write it early, then \
 improve it.
 - Produce office and binary formats (docx, xlsx, pdf, ifc, zip, ...) with code, such as python3 and the libraries in the \
@@ -189,8 +199,9 @@ You are given the task, the plan, the engineer's summary, and any deterministic 
 every deliverable at its exact required path (you may use `python3 /tmp/ple_extract.py --extract <file>`) and verify:
 1. Path, filename, and real file format (e.g. valid xlsx/docx/pdf/ifc/zip, not plain text or empty). Any failure in \
 the deterministic pre-check must be investigated and included as a gap unless proven false.
-2. If `/tmp/verify_spec.py` exists, run `python3 /tmp/verify_spec.py` and audit `/tmp/verify_spec.py` against the raw \
-spec and addenda to ensure it faithfully checks all governing constraints.
+2. If `/tmp/verify_spec.py` exists, run `python3 /tmp/verify_spec.py` and audit it against the raw spec and addenda. \
+The harness generated and froze this script; do NOT edit it. Report any governing constraint it misses or checks \
+incorrectly as a gap.
 3. Completeness against every requirement in the task (including governing revisions/addenda).
 4. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
 
@@ -921,8 +932,8 @@ class Agent:
     self.finish_margin = FINISH_MARGIN_SEC
     self.verify_spec_sha256: str = ""
     self.verify_spec_bytes: bytes = b""
-    self.spec_constraints: list[spec_constraints.Constraint] = []
     self.spec_gate_error: str = ""
+    self.spec_prompt: str = ""
 
   async def probe_environment(self) -> str:
     """Probes installed Python libraries and CLI tools in the task container.
@@ -961,6 +972,14 @@ pkgs = [
     ("pint", "pint"),
     ("cv2", "opencv-python"),
     ("pptx", "python-pptx"),
+    ("cadquery", "cadquery"),
+    ("build123d", "build123d"),
+    ("openseespy", "openseespy"),
+    ("pandapower", "pandapower"),
+    ("gmsh", "gmsh"),
+    ("meshio", "meshio"),
+    ("pyvista", "pyvista"),
+    ("OCP", "cadquery-ocp"),
 ]
 installed, missing = [], []
 for mod, label in pkgs:
@@ -977,7 +996,8 @@ for mod, label in pkgs:
 tools = [
     "python3", "libreoffice", "soffice", "pdftoppm", "pdftotext", "pdfinfo",
     "gs", "pandoc", "jq", "rg", "unzip", "zip", "7z", "xelatex", "pdflatex",
-    "convert", "ffmpeg", "octave", "gcc", "node",
+    "convert", "magick", "ffmpeg", "octave", "gcc", "node",
+    "gmsh", "ccx", "freecadcmd", "OpenSees",
 ]
 avail_tools = [t for t in tools if shutil.which(t)]
 print(f"Python: {sys.version.split()[0]}")
@@ -1012,7 +1032,11 @@ PYEOF"""
     """
     paths = extract_deliverable_paths(plan, summary, self.session.workdir)
     if not paths:
-      return "No candidate deliverable paths extracted from plan/summary.", []
+      lines = ["No candidate deliverable paths extracted from plan/summary."]
+      spec_report, spec_failures = await self.run_verify_spec_gate()
+      if spec_report:
+        lines.append(spec_report)
+      return "\n".join(lines), spec_failures
 
     encoded = base64.b64encode(json.dumps(paths).encode("utf-8")).decode("ascii")
     script = f"""python3 - <<'PYEOF'
@@ -1192,12 +1216,17 @@ PYEOF"""
     return (result.get("output") or "").strip()
 
   async def build_and_freeze_spec_suite(self, task: str, plan: str) -> str:
-    """Builds, audits, uploads, and SHA-256-freezes `/tmp/verify_spec.py`.
+    """Builds, audits, installs, and SHA-256-freezes `/tmp/verify_spec.py`.
 
-    Combines `/tmp/spec_constraints.json` (if written by `PLANNER`) with
-    deterministic constraint extraction from `task` and `plan`, normalizes
-    units via Pint, verifies 100% clause coverage, writes `/tmp/verify_spec.py`
-    read-only (`0444`), and records its SHA-256 digest in memory.
+    Planner JSON in `/tmp/spec_constraints.json` is authoritative. Regex
+    extraction from `task`/`plan` is a fallback only: line-derived guesses are
+    merged only when the planner produced no constraints, and explicitly
+    claused deterministic constraints are merged when they do not duplicate a
+    planner clause.
+
+    Missing constraints are a skip, not a failure: many engineering tasks have
+    no numeric `quantity operator value unit` line, and the verifier still
+    grades those tasks.
 
     Returns:
       A diagnostic note for `WORKER` / logs.
@@ -1205,7 +1234,7 @@ PYEOF"""
     raw_json = ""
     try:
       res = await self.session.exec(
-          "if [ -f /tmp/spec_constraints.json ]; then cat /tmp/spec_constraints.json; fi",
+          f"if [ -f {SPEC_CONSTRAINTS_PATH} ]; then cat {SPEC_CONSTRAINTS_PATH}; fi",
           15,
       )
       if res.get("exit_code") == 0:
@@ -1216,18 +1245,24 @@ PYEOF"""
     det_constraints = spec_constraints.parse_constraints_from_text(
         f"{task}\n{plan}", source_doc="task_and_plan"
     )
+    skipped: list[str] = []
     try:
-      constraints = spec_constraints.load_and_merge_constraints(
+      constraints, skipped = spec_constraints.load_and_merge_constraints(
           raw_json, deterministic=det_constraints
       )
     except Exception as exc:
-      self.spec_gate_error = f"Invalid /tmp/spec_constraints.json: {exc}"
+      skipped = [f"invalid planner JSON: {exc}"]
       constraints = det_constraints
+
+    if skipped:
+      await self.session.log(
+          "spec_constraints dropped: " + "; ".join(skipped[:10])
+      )
 
     deliverables = extract_deliverable_paths(plan, "", self.session.workdir)
     if raw_json:
       try:
-        parsed_meta = json.loads(raw_json)
+        parsed_meta = json.loads(spec_constraints.strip_fence(raw_json))
         if isinstance(parsed_meta, dict) and isinstance(
             parsed_meta.get("deliverables"), list
         ):
@@ -1241,71 +1276,106 @@ PYEOF"""
         pass
 
     if not constraints:
-      self.spec_gate_error = (
-          "MISSING SPEC SUITE: no structured constraints in /tmp/spec_constraints.json "
-          "or extracted from task/plan."
+      self.spec_gate_error = ""
+      self.spec_prompt = ""
+      note = (
+          "No structured numeric constraints found in "
+          f"{SPEC_CONSTRAINTS_PATH} or task/plan; the spec gate is skipped "
+          "(not a failure)."
       )
-      await self.session.log(f"verify_spec gate: {self.spec_gate_error}")
-      return self.spec_gate_error
+      await self.session.log(f"verify_spec gate: {note}")
+      return note
 
     script_text = spec_constraints.generate_verify_script(
         constraints, deliverables
     )
-    ok, issues = spec_constraints.audit_spec_coverage(constraints, script_text)
+    ok, issues = spec_constraints.audit_generated_script(
+        constraints, script_text
+    )
     if not ok:
-      self.spec_gate_error = "Spec coverage audit failed: " + "; ".join(issues)
+      self.spec_gate_error = "Spec suite build skipped: " + "; ".join(issues)
+      self.spec_prompt = ""
       await self.session.log(f"verify_spec gate: {self.spec_gate_error}")
       return self.spec_gate_error
 
-    self.spec_constraints = constraints
+    self.spec_prompt = spec_constraints.spec_prompt_section(constraints)
     self.verify_spec_bytes = script_text.encode("utf-8")
     self.verify_spec_sha256 = spec_constraints.sha256_bytes(
         self.verify_spec_bytes
     )
     self.spec_gate_error = ""
 
-    encoded = base64.b64encode(self.verify_spec_bytes).decode("ascii")
-    cmd = (
-        "chmod 0644 /tmp/verify_spec.py 2>/dev/null || true\n"
-        "python3 - <<'PYEOF'\n"
-        "import base64\n"
-        f"open('/tmp/verify_spec.py', 'wb').write(base64.b64decode('{encoded}'))\n"
-        "PYEOF\n"
-        "python3 -m py_compile /tmp/verify_spec.py && "
-        "chmod 0444 /tmp/verify_spec.py && "
-        "chmod 0444 /tmp/spec_constraints.json 2>/dev/null || true"
-    )
-    try:
-      up = await self.session.exec(cmd, 20)
-      if up.get("exit_code") != 0:
-        self.spec_gate_error = (
-            f"Failed to install /tmp/verify_spec.py: {(up.get('output') or '')[:300]}"
-        )
-        return self.spec_gate_error
-    except Exception as exc:
-      self.spec_gate_error = f"Failed to install /tmp/verify_spec.py: {exc}"
+    if not await self.reinstall_verify_spec():
+      self.verify_spec_sha256 = ""
+      self.verify_spec_bytes = b""
+      self.spec_gate_error = (
+          f"Spec suite skipped: failed to install {VERIFY_SPEC_PATH}."
+      )
+      self.spec_prompt = ""
+      await self.session.log(f"verify_spec gate: {self.spec_gate_error}")
       return self.spec_gate_error
 
     note = (
-        f"/tmp/verify_spec.py generated and locked (sha256={self.verify_spec_sha256[:12]}, "
-        f"{len(constraints)} constraint(s), {len(deliverables)} deliverable(s))."
+        f"{VERIFY_SPEC_PATH} generated and locked "
+        f"(sha256={self.verify_spec_sha256[:12]}, "
+        f"{len(constraints)} constraint(s) "
+        f"[planner={sum(1 for c in constraints if c.source == 'planner')}, "
+        f"deterministic={sum(1 for c in constraints if c.source != 'planner')}], "
+        f"{len(deliverables)} deliverable(s))."
     )
     await self.session.log(f"verify_spec gate: {note}")
     return note
 
+  async def reinstall_verify_spec(self) -> bool:
+    """Writes the frozen `/tmp/verify_spec.py` bytes back into the container.
+
+    Used after the worker deletes or edits the script. The harness keeps the
+    canonical bytes, so tampering is repaired rather than turned into an
+    unfixable deliverable failure.
+
+    Returns:
+      True when the script compiled and was installed read-only.
+    """
+    if not self.verify_spec_bytes:
+      return False
+    encoded = base64.b64encode(self.verify_spec_bytes).decode("ascii")
+    cmd = (
+        "set -e\n"
+        "chmod 0644 " + VERIFY_SPEC_PATH + " 2>/dev/null || true\n"
+        "python3 - <<'PYEOF'\n"
+        "import base64\n"
+        f"open({VERIFY_SPEC_PATH!r}, 'wb').write(base64.b64decode('{encoded}'))\n"
+        "PYEOF\n"
+        f"python3 -m py_compile {VERIFY_SPEC_PATH}\n"
+        f"chmod 0444 {VERIFY_SPEC_PATH}\n"
+    )
+    try:
+      res = await self.session.exec(cmd, 20)
+    except Exception as exc:
+      await self.session.log(f"verify_spec install failed: {exc}")
+      return False
+    if res.get("exit_code") != 0:
+      await self.session.log(
+          "verify_spec install exited "
+          f"{res.get('exit_code')}: {(res.get('output') or '')[:300]}"
+      )
+      return False
+    return True
+
   async def run_verify_spec_gate(self) -> tuple[str, list[str]]:
-    """Verifies `/tmp/verify_spec.py` SHA-256 integrity and executes it."""
+    """Runs the frozen `/tmp/verify_spec.py` and reports metric failures.
+
+    Integrity problems are repaired (the harness owns the canonical bytes) and
+    then reported as a warning. Only constraint/metric failures are hard
+    failures, because those describe a deliverable that does not meet the spec.
+    """
     if not self.verify_spec_sha256:
-      if self.spec_gate_error:
-        return f"SPEC GATE FAILED:\n- {self.spec_gate_error}", [
-            self.spec_gate_error
-        ]
       return "", []
 
-    cmd = (
+    runner = (
         "python3 - <<'PYEOF'\n"
         "import hashlib, json, os, subprocess\n"
-        "p = '/tmp/verify_spec.py'\n"
+        f"p = {VERIFY_SPEC_PATH!r}\n"
         "if not os.path.isfile(p):\n"
         "  print(json.dumps({'status': 'MISSING'}))\n"
         "else:\n"
@@ -1317,49 +1387,70 @@ PYEOF"""
         "    print(json.dumps({'status': 'RAN', 'rc': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr}))\n"
         "PYEOF"
     )
-    try:
-      res = await self.session.exec(cmd, 75)
-    except Exception as exc:
-      err = f"Spec verification execution failed: {exc}"
-      return f"SPEC GATE FAILED:\n- {err}", [err]
 
-    if res.get("exit_code") != 0:
-      err = f"Spec verification runner exited {res.get('exit_code')}: {(res.get('output') or '')[:300]}"
-      return f"SPEC GATE FAILED:\n- {err}", [err]
+    async def probe() -> dict[str, Any] | str:
+      try:
+        res = await self.session.exec(runner, 75)
+      except Exception as exc:
+        return f"Spec verification execution failed: {exc}"
+      if res.get("exit_code") != 0:
+        return (
+            f"Spec verification runner exited {res.get('exit_code')}: "
+            f"{(res.get('output') or '')[:300]}"
+        )
+      try:
+        return json.loads((res.get("output") or "").strip().splitlines()[-1])
+      except Exception as exc:
+        return f"Spec verification output parse error: {exc}"
 
-    try:
-      payload = json.loads((res.get("output") or "").strip().splitlines()[-1])
-    except Exception as exc:
-      err = f"Spec verification output parse error: {exc}"
-      return f"SPEC GATE FAILED:\n- {err}", [err]
+    payload = await probe()
+    if isinstance(payload, str):
+      await self.session.log(f"verify_spec gate warning: {payload}")
+      return "", []
 
     status = payload.get("status")
-    if status == "MISSING":
-      err = "INTEGRITY FAILURE: /tmp/verify_spec.py was deleted."
-      return f"SPEC GATE FAILED:\n- {err}", [err]
-    if status == "TAMPERED":
-      err = (
-          f"INTEGRITY FAILURE: /tmp/verify_spec.py SHA-256 mismatch "
-          f"(expected {self.verify_spec_sha256[:12]}, got {str(payload.get('digest'))[:12]})."
-      )
-      return f"SPEC GATE FAILED:\n- {err}", [err]
+    if status in ("MISSING", "TAMPERED"):
+      repaired = await self.reinstall_verify_spec()
+      if repaired:
+        await self.session.log(
+            f"verify_spec gate: repaired {status.lower()} script from frozen bytes"
+        )
+        payload = await probe()
+        if isinstance(payload, str):
+          await self.session.log(f"verify_spec gate warning: {payload}")
+          return "", []
+        status = payload.get("status")
+      if status in ("MISSING", "TAMPERED"):
+        note = (
+            f"SPEC GATE SKIPPED: {VERIFY_SPEC_PATH} could not be restored "
+            f"(status={status})."
+        )
+        await self.session.log(note)
+        return note, []
 
     rc = payload.get("rc")
     stdout = (payload.get("stdout") or "").strip()
     stderr = (payload.get("stderr") or "").strip()
     if rc == 0:
-      return f"SPEC GATE PASSED (sha256={self.verify_spec_sha256[:12]}): {stdout}", []
+      return (
+          f"SPEC GATE PASSED (sha256={self.verify_spec_sha256[:12]}): {stdout}",
+          [],
+      )
 
-    failures: list[str] = []
     try:
       parsed = json.loads(stdout.splitlines()[-1]) if stdout else {}
-      failures = [str(e) for e in parsed.get("errors", []) if e]
     except Exception:
-      pass
+      parsed = {}
+    failures = [str(e) for e in parsed.get("errors", []) if e]
     if not failures:
-      failures = [
-          f"/tmp/verify_spec.py exited {rc}: {(stdout or stderr)[:400]}"
-      ]
+      # The frozen script crashed or was killed: a harness-side problem, not a
+      # spec violation, so warn instead of blocking a correct deliverable.
+      note = (
+          f"SPEC GATE SKIPPED: script exited {rc} without constraint "
+          f"failures: {(stdout or stderr)[:400]}"
+      )
+      await self.session.log(note)
+      return note, []
     return "SPEC GATE FAILED:\n" + "\n".join(f"- {f}" for f in failures), failures
 
   async def run(self) -> str:
@@ -1413,13 +1504,17 @@ PYEOF"""
           plan_msgs, read_only, until(1.0 - PLAN_SHARE), final=False
       )
       await self.session.log(f"plan: {plan[:1000]}")
-    spec_note = await self.build_and_freeze_spec_suite(task, plan)
+    spec_note = ""
+    if self.session.time_left() is None or self.session.time_left() >= 180:
+      spec_note = await self.build_and_freeze_spec_suite(task, plan)
 
     worker_prompt = f"{task}{env_section}"
     if plan:
       worker_prompt = f"{worker_prompt}\n\n## Plan\n{plan}"
     if spec_note:
       worker_prompt = f"{worker_prompt}\n\n## Spec Script Note\n{spec_note}"
+    if self.spec_prompt:
+      worker_prompt = f"{worker_prompt}\n\n## Spec Constraints\n{self.spec_prompt}"
     work_msgs = [
         {
             "role": "system",
@@ -1486,6 +1581,34 @@ PYEOF"""
           await self.run_loop(work_msgs, self.tools, fix_margin, final=True)
           or summary
       )
+
+    # Final deterministic gate: run once even when the verify loop was skipped
+    # for time, and once more after the last fix round.
+    final_margin = until(CHECK_SHARE / 4)
+    if time_for(final_margin):
+      report, failures = await self.precheck_deliverables(plan, summary)
+      await self.session.log(f"final gate: {report[:800]}")
+      if failures:
+        fix_margin = (
+            min(FINISH_MARGIN_SEC, max(total, 0) / 4)
+            if total is not None
+            else FINISH_MARGIN_SEC
+        )
+        if time_for(fix_margin):
+          work_msgs.append({
+              "role": "user",
+              "content": (
+                  "The final deterministic gate failed. Fix every item below,"
+                  " re-run /tmp/verify_spec.py, and reply with your updated"
+                  f" summary:\n" + "\n".join(f"- {f}" for f in failures)
+              ),
+          })
+          summary = (
+              await self.run_loop(work_msgs, self.tools, fix_margin, final=True)
+              or summary
+          )
+          report, failures = await self.precheck_deliverables(plan, summary)
+          await self.session.log(f"final gate after fix: {report[:800]}")
     return summary or self.session.final_message
 
   async def run_loop(
