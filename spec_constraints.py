@@ -12,7 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Structured spec-constraint parsing, Pint unit normalization, and test generation."""
+"""Structured spec-constraint parsing, Pint unit normalization, and test generation.
+
+The planner writes `/tmp/spec_constraints.json`; this module validates it,
+normalizes thresholds with Pint, and generates a self-contained
+`/tmp/verify_spec.py` that the task container can run without Pint. The
+generated script compares `/tmp/deliverable_metrics.json` (written by the
+worker) against the constraints.
+
+Pint is optional at import time: without it the module degrades to exact-unit
+comparisons instead of crashing the harness.
+"""
 
 from __future__ import annotations
 
@@ -23,57 +33,114 @@ import json
 import re
 from typing import Any
 
-import pint
+try:  # Pint is installed by requirements.txt; degrade rather than crash.
+  import pint
 
-UREG = pint.UnitRegistry()
-# Define common physical-engineering units/aliases not always built in as named.
-for _defn in (
-    "psf = lbf / foot**2",
-    "ksi = 1000 * lbf / inch**2",
-    "klf = 1000 * lbf / foot",
-    "plf = lbf / foot",
-    "gpm = gallon / minute",
-    "cfm = foot**3 / minute",
-    "fps = foot / second",
-):
-  try:
-    UREG.define(_defn)
-  except Exception:
-    pass
+  UREG: Any = pint.UnitRegistry()
+  PINT_AVAILABLE = True
+except Exception:  # pragma: no cover - exercised only on a broken install
+  pint = None
+  UREG = None
+  PINT_AVAILABLE = False
 
-UNIT_ALIASES = {
+if UREG is not None:
+  # Define common physical-engineering units/aliases not always built in.
+  for _defn in (
+      "psf = lbf / foot**2",
+      "ksi = 1000 * lbf / inch**2",
+      "klf = 1000 * lbf / foot",
+      "plf = lbf / foot",
+      "gpm = gallon / minute",
+      "cfm = foot**3 / minute",
+      "fps = foot / second",
+  ):
+    try:
+      UREG.define(_defn)
+    except Exception:
+      pass
+
+# Lowercase spellings -> Pint-parseable canonical unit strings. Pint is
+# case-sensitive, so this table is what makes "KPA", "PSI" and "GPM" work.
+UNIT_ALIASES: dict[str, str] = {
     "%": "percent",
     "pct": "percent",
+    "percent": "percent",
+    "dimensionless": "dimensionless",
+    "m": "m",
+    "mm": "mm",
+    "cm": "cm",
+    "km": "km",
     "in": "inch",
     "in.": "inch",
     "ft": "foot",
     "ft.": "foot",
+    "yd": "yard",
+    "cy": "yard**3",
+    "cu yd": "yard**3",
     "sq ft": "foot**2",
     "sf": "foot**2",
     "sq in": "inch**2",
     "si": "inch**2",
-    "cy": "yard**3",
-    "cu yd": "yard**3",
+    "m2": "m**2",
+    "m3": "m**3",
+    "l": "liter",
+    "gal": "gallon",
     "gal/min": "gpm",
+    "gpm": "gpm",
     "ft3/min": "cfm",
+    "cfm": "cfm",
     "ft/s": "fps",
+    "fps": "fps",
+    "m/s": "m/s",
+    "m3/s": "m**3/s",
+    "km/h": "kilometer/hour",
+    "kph": "kilometer/hour",
+    "mph": "mile/hour",
+    "pa": "Pa",
+    "kpa": "kPa",
+    "mpa": "MPa",
+    "gpa": "GPa",
+    "psf": "psf",
+    "psi": "psi",
+    "ksi": "ksi",
+    "klf": "klf",
+    "plf": "plf",
     "lbf/ft2": "psf",
     "lb/ft2": "psf",
     "lbf/in2": "psi",
     "lb/in2": "psi",
-    "kips": "kip",
     "kip/ft": "klf",
+    "n": "N",
+    "kn": "kN",
+    "lbf": "lbf",
+    "lb": "lb",
+    "kips": "kip",
+    "kip": "kip",
+    "kg": "kg",
+    "g": "g",
     "v": "volt",
     "kv": "kilovolt",
     "a": "ampere",
     "ma": "milliampere",
+    "w": "watt",
     "kw": "kilowatt",
     "mw": "megawatt",
     "kva": "kilovolt * ampere",
+    "hz": "Hz",
     "degc": "degC",
-    "c": "degC",
     "degf": "degF",
+    "c": "degC",
     "f": "degF",
+    "k": "kelvin",
+    "s": "second",
+    "sec": "second",
+    "min": "minute",
+    "hr": "hour",
+    "h": "hour",
+    "hour": "hour",
+    "day": "day",
+    "yr": "year",
+    "year": "year",
 }
 
 VALID_OPS = {"<=", ">=", "<", ">", "==", "!="}
@@ -98,15 +165,85 @@ OP_MAP = {
     "!=": "!=",
 }
 
+# A unit that can follow a numeric threshold. Longer alternatives come first
+# where one spelling is a prefix of another (m3/s before m, kPa before Pa).
+_UNIT_PATTERN = (
+    r"%(?=\s|$|[,.;:)])|(?:m3/s|m/s|km/h|mph|kph|psf|psi|ksi|klf|plf|kPa|MPa|"
+    r"GPa|Pa|kips?|kN|N|lbf|lb|mm|cm|km|min|m|in\.?|ft\.?|yd|cy|gpm|cfm|fps|"
+    r"kVA|kW|MW|kV|mA|A|Hz|W|degC|degF|K|hour|hr|s)\b"
+)
+_CLAUSE_PATTERN = (
+    r"(?:(?P<clause>(?:Clause|Section|Art\.?|Article|Req\.?|Item|§)\s*"
+    r"[A-Za-z0-9._-]+)\s*[:\-–—]\s*)?"
+)
+_OP_PATTERN = (
+    r"(?P<op><=|>=|<|>|==|!=|≤|≥|at\s+most|at\s+least|no\s+more\s+than|"
+    r"no\s+less\s+than|not\s+exceed|minimum|maximum)"
+)
+
+# "wall thickness at least 8 in"
 CONSTRAINT_LINE_RE = re.compile(
-    r"(?:(?P<clause>(?:Clause|Section|Art\.?|Article|Req\.?|Item)\s+[A-Za-z0-9._-]+)\s*[:\-]\s*)?"
-    r"(?P<qty>[A-Za-z][A-Za-z0-9_ /\-]{2,48}?)\s+"
-    r"(?P<op><=|>=|<|>|==|!=|≤|≥|at\s+most|at\s+least|no\s+more\s+than|no\s+less\s+than|not\s+exceed)\s+"
-    r"(?P<val>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
-    r"(?P<unit>%(?=\s|$|[,.;:)])|(?:psf|psi|ksi|klf|plf|kPa|MPa|GPa|Pa|kips?|kN|N|lbf|lb|"
-    r"mm|cm|m|km|in\.?|ft\.?|yd|cy|gpm|cfm|fps|kVA|kW|MW|kV|V|A|Hz|degC|degF)\b)",
+    _CLAUSE_PATTERN
+    + r"(?P<qty>[A-Za-z][A-Za-z0-9_ /\-]{2,60}?)\s+"
+    + _OP_PATTERN
+    + r"\s+(?P<val>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
+    + rf"(?P<unit>{_UNIT_PATTERN})",
     re.IGNORECASE,
 )
+
+# "minimum compressive strength of 4000 psi"
+CONSTRAINT_NOUN_RE = re.compile(
+    _CLAUSE_PATTERN
+    + r"(?P<op>minimum|maximum|at\s+least|at\s+most|no\s+more\s+than|"
+    r"no\s+less\s+than|not\s+exceed)\s+"
+    + r"(?P<qty>[A-Za-z][A-Za-z0-9_ /\-]{2,60}?)\s+"
+    + r"(?:of\s+|is\s+|shall\s+be\s+)?"
+    + r"(?P<val>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
+    + rf"(?P<unit>{_UNIT_PATTERN})",
+    re.IGNORECASE,
+)
+
+# "minimum 2 in clearance"
+CONSTRAINT_OP_VAL_QTY_RE = re.compile(
+    _CLAUSE_PATTERN
+    + r"(?P<op>minimum|maximum|at\s+least|at\s+most|no\s+more\s+than|"
+    r"no\s+less\s+than|not\s+exceed)\s+"
+    + r"(?P<val>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
+    + rf"(?P<unit>{_UNIT_PATTERN})\s+"
+    + r"(?:of\s+)?(?P<qty>[A-Za-z][A-Za-z0-9_ /\-]{2,40})",
+    re.IGNORECASE,
+)
+
+_AUX = re.compile(
+    r"\b(?:shall|will|must|should|is|are|was|were|be|being|been|has|have|"
+    r"had|can|may)\b",
+    re.IGNORECASE,
+)
+_LEADING_ARTICLE = re.compile(r"^(?:the|a|an|this|that|these|those)\s+", re.I)
+_BAD_QTY_TOKENS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "check", "ensure", "for",
+    "in", "is", "it", "its", "least", "maximum", "minimum", "most", "no",
+    "not", "of", "on", "or", "per", "provide", "see", "shall", "should",
+    "submit", "that", "the", "these", "this", "those", "to", "use", "using",
+    "verify", "with",
+}
+# "2 in the report" is prose, not inches.
+_IN_AMBIGUOUS_NEXT = {
+    "a", "accordance", "addition", "all", "an", "any", "case", "each",
+    "general", "lieu", "order", "situations", "that", "the", "these", "this",
+    "those", "total", "where", "which", "writing",
+}
+
+COMMON_UNITS = [
+    "m", "mm", "cm", "km", "ft", "in", "yd", "m**2", "m**3", "L", "gal",
+    "Pa", "kPa", "MPa", "GPa", "psf", "psi", "ksi",
+    "N", "kN", "lbf", "kip", "klf", "plf",
+    "kg", "g", "lb",
+    "m**3/s", "gpm", "cfm", "m/s", "fps", "km/h", "kph", "mph",
+    "V", "kV", "A", "mA", "W", "kW", "MW", "kVA", "Hz",
+    "K", "degC", "degF", "second", "minute", "hour",
+    "dimensionless", "%", "percent",
+]
 
 
 @dataclass
@@ -120,8 +257,10 @@ class Constraint:
   operator: str
   threshold: float
   applies_to: str
+  source_ref: str = ""
   normalized_value: float | None = None
   normalized_unit: str = ""
+  source: str = "planner"
 
 
 def canonical_unit(unit: str) -> str:
@@ -140,6 +279,37 @@ def canonical_op(op: str) -> str:
   raise ValueError(f"Unsupported operator: {op!r}")
 
 
+def strip_fence(raw: str) -> str:
+  """Strips a Markdown code fence around a JSON document, if present."""
+  text = (raw or "").strip()
+  match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.S | re.I)
+  return match.group(1).strip() if match else text
+
+
+def conversion_affine(
+    from_unit: str, to_unit: str
+) -> tuple[float, float] | None:
+  """Returns `(scale, offset)` so `value * scale + offset` converts units.
+
+  Unlike a plain factor, this handles affine units such as degC and degF.
+  """
+  src, dst = canonical_unit(from_unit), canonical_unit(to_unit)
+  if UREG is None:
+    return (1.0, 0.0) if src.lower() == dst.lower() else None
+  try:
+    zero = UREG.Quantity(0.0, src).to(dst).magnitude
+    one = UREG.Quantity(1.0, src).to(dst).magnitude
+    return float(one - zero), float(zero)
+  except Exception:
+    return None
+
+
+def conversion_factor(from_unit: str, to_unit: str) -> float | None:
+  """Returns the multiplicative scale for linear units, or `None`."""
+  affine = conversion_affine(from_unit, to_unit)
+  return affine[0] if affine is not None else None
+
+
 def normalize_constraint(item: dict[str, Any]) -> Constraint:
   """Validates a constraint dict and normalizes its threshold with Pint."""
   source_doc = str(item.get("source_doc") or "spec").strip()
@@ -149,12 +319,25 @@ def normalize_constraint(item: dict[str, Any]) -> Constraint:
   op = canonical_op(str(item.get("operator") or ""))
   threshold = float(item["threshold"])
   applies_to = str(item.get("applies_to") or "").strip()
+  source = str(item.get("source") or "planner").strip() or "planner"
+  source_ref = str(item.get("source_ref") or "").strip()
   if not clause or not quantity or not applies_to:
     raise ValueError("Constraint missing required clause, quantity, or applies_to")
 
   pint_unit = canonical_unit(unit)
-  q = UREG.Quantity(threshold, pint_unit)
-  base_q = q.to_base_units()
+  if UREG is not None:
+    try:
+      base_q = UREG.Quantity(threshold, pint_unit).to_base_units()
+    except Exception as exc:
+      raise ValueError(
+          f"cannot normalize unit {unit!r} ({pint_unit!r}): {exc}"
+      ) from exc
+    normalized_value = float(base_q.magnitude)
+    normalized_unit = str(base_q.units)
+  else:
+    normalized_value = threshold
+    normalized_unit = pint_unit
+
   return Constraint(
       source_doc=source_doc,
       clause=clause,
@@ -163,131 +346,228 @@ def normalize_constraint(item: dict[str, Any]) -> Constraint:
       operator=op,
       threshold=threshold,
       applies_to=applies_to,
-      normalized_value=float(base_q.magnitude),
-      normalized_unit=str(base_q.units),
+      normalized_value=normalized_value,
+      normalized_unit=normalized_unit,
+      source=source,
+      source_ref=source_ref,
   )
 
 
-def conversion_factor(from_unit: str, to_unit: str) -> float | None:
-  """Returns multiplicative factor from `from_unit` to `to_unit` for linear units."""
-  try:
-    q = UREG.Quantity(1.0, canonical_unit(from_unit)).to(canonical_unit(to_unit))
-    return float(q.magnitude)
-  except Exception:
-    return None
+def _clean_quantity(raw: str) -> str:
+  """Turns a captured phrase into a short noun phrase suitable as a metric key."""
+  qty = re.sub(r"\s+", " ", raw or "").strip(" :-–—")
+  qty = _LEADING_ARTICLE.sub("", qty)
+  qty = _AUX.split(qty, maxsplit=1)[0].strip()
+  qty = _LEADING_ARTICLE.sub("", qty)
+  return re.sub(r"\s+", " ", qty).strip()
+
+
+def _valid_quantity(qty: str) -> bool:
+  """Rejects verb phrases and stopword fragments as metric names."""
+  if not qty or len(qty) < 3 or len(qty.split()) > 5:
+    return False
+  tokens = [t.strip(".,;:()[]").lower() for t in qty.split()]
+  return not any(t in _BAD_QTY_TOKENS for t in tokens)
+
+
+def _in_is_prose(line: str, match: re.Match[str]) -> bool:
+  """Detects `2 in the report` (prose) as opposed to `2 in of cover`."""
+  if (match.group("unit") or "").strip().rstrip(".").lower() != "in":
+    return False
+  tail = line[match.end():].lstrip()
+  first = re.match(r"[A-Za-z]+", tail)
+  return bool(first and first.group(0).lower() in _IN_AMBIGUOUS_NEXT)
+
+
+def _line_constraints(
+    line: str, line_no: int, source_doc: str
+) -> list[Constraint]:
+  """Extracts and validates every numeric constraint on one line."""
+  found: list[Constraint] = []
+  candidates: list[tuple[int, int, str, re.Match[str]]] = []
+  for kind, pattern in (
+      ("line", CONSTRAINT_LINE_RE),
+      ("noun", CONSTRAINT_NOUN_RE),
+      ("opval", CONSTRAINT_OP_VAL_QTY_RE),
+  ):
+    for match in pattern.finditer(line):
+      candidates.append(
+          (match.start(), -(match.end() - match.start()), kind, match)
+      )
+  # Prefer the earliest, longest reading and discard overlapping alternatives
+  # (e.g. "at least 3 ft" in "footing shall be at least 3 ft below grade").
+  candidates.sort(key=lambda item: (item[0], item[1]))
+  accepted: list[tuple[int, int]] = []
+  for start, _neglen, kind, match in candidates:
+    end = match.end()
+    if any(start < a_end and end > a_start for a_start, a_end in accepted):
+      continue
+    raw_qty = (match.group("qty") or "").strip()
+    # In "minimum 2 in the report", "the report" is prose, not a metric.
+    if kind == "opval" and re.match(
+        r"^(?:the|a|an|this|that|these|those)\b", raw_qty, re.I
+    ):
+      continue
+    if _in_is_prose(line, match):
+      continue
+    qty = _clean_quantity(raw_qty)
+    if not _valid_quantity(qty):
+      continue
+    try:
+      op = canonical_op(match.group("op"))
+      val = float(match.group("val"))
+    except (ValueError, TypeError):
+      continue
+    accepted.append((start, end))
+    unit = (match.group("unit") or "").strip()
+    clause = (match.groupdict().get("clause") or "").strip()
+    clause = clause or f"{source_doc}:L{line_no}"
+    slug = re.sub(r"[^a-z0-9]+", "_", qty.lower()).strip("_") or "metric"
+    try:
+      found.append(
+          normalize_constraint({
+              "source_doc": source_doc,
+              "clause": clause,
+              "quantity": qty,
+              "unit": unit,
+              "operator": op,
+              "threshold": val,
+              "applies_to": slug,
+              "source": "deterministic",
+          })
+      )
+    except Exception:
+      continue
+  return found
 
 
 def parse_constraints_from_text(
     text: str, source_doc: str = "task_instruction"
 ) -> list[Constraint]:
-  """Deterministically extracts explicit numeric constraints from spec text."""
+  """Deterministically extracts explicit numeric constraints from spec text.
+
+  This is a fallback for when the planner does not write structured JSON. It is
+  deliberately conservative: a candidate is dropped unless it has a short noun
+  phrase, a known unit, and an unambiguous reading.
+  """
   found: list[Constraint] = []
-  seen: set[tuple[str, str, float]] = set()
-  for idx, line in enumerate((text or "").splitlines(), start=1):
-    for match in CONSTRAINT_LINE_RE.finditer(line):
-      qty = re.sub(r"\s+", " ", match.group("qty")).strip(" :-")
-      op = canonical_op(match.group("op"))
-      val = float(match.group("val"))
-      unit = match.group("unit").strip()
-      clause = (match.group("clause") or f"{source_doc}:L{idx}").strip()
-      slug = re.sub(r"[^a-z0-9]+", "_", qty.lower()).strip("_") or "metric"
-      key = (slug, op, val)
+  seen: set[tuple[str, str, float, str]] = set()
+  for line_no, line in enumerate((text or "").splitlines(), start=1):
+    for constraint in _line_constraints(line, line_no, source_doc):
+      key = (
+          constraint.applies_to,
+          constraint.operator,
+          constraint.threshold,
+          constraint.unit.lower(),
+      )
       if key in seen:
         continue
       seen.add(key)
-      try:
-        found.append(
-            normalize_constraint({
-                "source_doc": source_doc,
-                "clause": clause,
-                "quantity": qty,
-                "unit": unit,
-                "operator": op,
-                "threshold": val,
-                "applies_to": slug,
-            })
-        )
-      except Exception:
-        continue
+      found.append(constraint)
   return found
 
 
 def load_and_merge_constraints(
     raw_json: str, deterministic: list[Constraint] | None = None
-) -> list[Constraint]:
-  """Parses JSON constraints from PLANNER and merges deterministic clauses."""
+) -> tuple[list[Constraint], list[str]]:
+  """Parses planner JSON and merges deterministic clauses conservatively.
+
+  A valid planner constraint list wins. Deterministic constraints are merged
+  only when they carry an explicit clause (not a line-number fallback), so
+  prose-derived guesses cannot pollute a good planner suite. Without planner
+  constraints, all deterministic constraints are used.
+
+  Args:
+    raw_json: Contents of `/tmp/spec_constraints.json`.
+    deterministic: Constraints extracted from the task text and plan.
+
+  Returns:
+    A tuple `(constraints, skipped)` where `skipped` describes invalid planner
+    items that were dropped.
+  """
   items: list[dict[str, Any]] = []
   if raw_json and raw_json.strip():
-    parsed = json.loads(raw_json)
+    parsed = json.loads(strip_fence(raw_json))
     if isinstance(parsed, dict) and isinstance(parsed.get("constraints"), list):
       items = parsed["constraints"]
     elif isinstance(parsed, list):
       items = parsed
     else:
-      raise ValueError("spec_constraints.json must be a list or {constraints: [...]}")
+      raise ValueError(
+          "spec_constraints.json must be a list or {constraints: [...]}"
+      )
 
   merged: list[Constraint] = []
-  seen_clauses: set[str] = set()
+  skipped: list[str] = []
+  seen: set[tuple[str, str, float, str]] = set()
   for item in items:
-    c = normalize_constraint(item)
-    merged.append(c)
-    seen_clauses.add(c.clause)
-
-  for c in deterministic or []:
-    if c.clause not in seen_clauses:
-      merged.append(c)
-      seen_clauses.add(c.clause)
-  return merged
-
-
-COMMON_UNITS = [
-    "m", "mm", "cm", "km", "ft", "in",
-    "Pa", "kPa", "MPa", "GPa", "psf", "psi", "ksi",
-    "N", "kN", "lbf", "kip", "klf", "plf",
-    "kg", "g", "lb",
-    "m**3/s", "gpm", "cfm", "m/s", "fps",
-    "V", "kV", "A", "mA", "W", "kW", "MW", "kVA", "Hz",
-    "dimensionless", "%", "percent",
-]
-
-
-def _unit_family_table(constraints: list[Constraint]) -> dict[str, dict[str, float]]:
-  """Builds a self-contained linear unit-conversion table for the task container."""
-  families: dict[str, dict[str, float]] = {}
-  for c in constraints:
-    if not c.normalized_unit:
+    if not isinstance(item, dict):
+      skipped.append(f"not an object: {item!r}")
       continue
     try:
-      target_dim = UREG.Quantity(1.0, canonical_unit(c.unit)).dimensionality
-    except Exception:
+      constraint = normalize_constraint(item)
+    except Exception as exc:
+      label = item.get("clause") or item.get("quantity") or "?"
+      skipped.append(f"{label}: {exc}")
       continue
-    table: dict[str, float] = {}
-    for cand in dict.fromkeys([c.unit, *COMMON_UNITS]):
-      try:
-        if UREG.Quantity(1.0, canonical_unit(cand)).dimensionality != target_dim:
-          continue
-      except Exception:
+    key = (
+        constraint.clause,
+        constraint.quantity,
+        constraint.threshold,
+        constraint.unit.lower(),
+    )
+    if key in seen:
+      continue
+    seen.add(key)
+    merged.append(constraint)
+
+  planner_count = len(merged)
+  clauses = {
+      (c.clause, c.quantity, c.operator, c.threshold, c.unit.lower())
+      for c in merged
+  }
+  for constraint in deterministic or []:
+    line_derived = constraint.clause.startswith(
+        f"{constraint.source_doc}:L"
+    )
+    if planner_count and line_derived:
+      continue
+    key = (
+        constraint.clause,
+        constraint.quantity,
+        constraint.operator,
+        constraint.threshold,
+        constraint.unit.lower(),
+    )
+    if key in clauses:
+      continue
+    clauses.add(key)
+    merged.append(constraint)
+  return merged, skipped
+
+
+def _unit_family_table(
+    constraints: list[Constraint],
+) -> dict[str, dict[str, list[float]]]:
+  """Builds a self-contained affine unit-conversion table for the container."""
+  families: dict[str, dict[str, list[float]]] = {}
+  for constraint in constraints:
+    target = constraint.normalized_unit
+    if not target:
+      continue
+    table = families.setdefault(target, {})
+    for candidate in dict.fromkeys([constraint.unit, *COMMON_UNITS]):
+      affine = conversion_affine(candidate, target)
+      if affine is None:
         continue
-      factor = conversion_factor(cand, c.normalized_unit)
-      if factor is not None:
-        table[cand.lower()] = factor
-        table[canonical_unit(cand).lower()] = factor
-    if table:
-      families[c.normalized_unit] = table
+      scale, offset = affine
+      table[candidate.strip().lower()] = [scale, offset]
+      table[canonical_unit(candidate).strip().lower()] = [scale, offset]
+    table[target.strip().lower()] = [1.0, 0.0]
   return families
 
 
-def generate_verify_script(
-    constraints: list[Constraint], deliverables: list[str]
-) -> str:
-  """Generates an executable, traceable `/tmp/verify_spec.py` from constraints."""
-  serialized = [asdict(c) for c in constraints]
-  unit_tables = _unit_family_table(constraints)
-  clause_map = {
-      c.clause: f"check_{idx:03d}_{re.sub(r'[^a-z0-9]+', '_', c.applies_to.lower()).strip('_') or 'req'}"
-      for idx, c in enumerate(constraints, start=1)
-  }
-  return f'''#!/usr/bin/env python3
+_SCRIPT_TEMPLATE = r'''#!/usr/bin/env python3
 """Auto-generated deterministic spec verification suite (do not edit)."""
 
 from __future__ import annotations
@@ -297,107 +577,169 @@ import operator
 import os
 import sys
 
-DELIVERABLES = {json.dumps(deliverables, indent=2)}
-CONSTRAINTS = {json.dumps(serialized, indent=2)}
-UNIT_FACTORS = {json.dumps(unit_tables, indent=2)}
-CLAUSE_CHECKS = {json.dumps(clause_map, indent=2)}
-METRICS_PATH = "/tmp/deliverable_metrics.json"
+if "/tmp" not in sys.path:
+  sys.path.insert(0, "/tmp")
+try:
+  import deliverable_extractors as _dext
+except Exception:
+  _dext = None
 
-OPS = {{
+DELIVERABLES = __DELIVERABLES__
+CONSTRAINTS = __CONSTRAINTS__
+UNIT_FACTORS = __UNIT_FACTORS__
+CLAUSE_CHECKS = __CLAUSE_CHECKS__
+METRICS_PATH = os.environ.get(
+    "VERIFY_METRICS_PATH", "/tmp/deliverable_metrics.json"
+)
+TEMPLATE_PATH = os.environ.get(
+    "VERIFY_METRICS_TEMPLATE", "/tmp/deliverable_metrics.template.json"
+)
+
+OPS = {
     "<=": operator.le,
     ">=": operator.ge,
     "<": operator.lt,
     ">": operator.gt,
     "==": operator.eq,
     "!=": operator.ne,
-}}
+}
 
 
-def to_normalized(value: float, unit: str, target_unit: str) -> float:
-  if not target_unit or unit == target_unit:
+def to_normalized(value, unit, target_unit):
+  if not target_unit or (unit or "").strip().lower() == target_unit.strip().lower():
     return float(value)
-  table = UNIT_FACTORS.get(target_unit, {{}})
+  table = UNIT_FACTORS.get(target_unit, {})
   key = (unit or "dimensionless").strip().lower()
   if key not in table:
-    raise ValueError(f"Cannot convert unit {{unit!r}} to {{target_unit!r}}")
-  return float(value) * table[key]
+    raise ValueError(f"Cannot convert unit {unit!r} to {target_unit!r}")
+  scale, offset = table[key]
+  return float(value) * scale + offset
 
 
-def check_deliverables() -> list[str]:
-  errors: list[str] = []
-  if not DELIVERABLES:
-    return ["No required deliverable paths recorded."]
+def check_deliverables():
+  errors = []
   for path in DELIVERABLES:
     if not os.path.isfile(path):
-      errors.append(f"Missing deliverable file: {{path}}")
+      errors.append(f"Missing deliverable file: {path}")
     elif os.path.getsize(path) <= 0:
-      errors.append(f"Empty deliverable file (0 bytes): {{path}}")
+      errors.append(f"Empty deliverable file (0 bytes): {path}")
+  if _dext is not None and DELIVERABLES:
+    errors.extend(_dext.sanity_check_deliverables(DELIVERABLES))
   return errors
 
 
-def check_constraints() -> tuple[list[str], dict[str, str]]:
-  errors: list[str] = []
-  coverage: dict[str, str] = {{}}
+def write_template():
+  template = {
+      c["applies_to"]: {"value": None, "unit": c["unit"]}
+      for c in CONSTRAINTS
+  }
+  with open(TEMPLATE_PATH, "w", encoding="utf-8") as fh:
+    json.dump(template, fh, indent=2)
+  return TEMPLATE_PATH
+
+
+def check_constraints():
+  errors = []
+  coverage = {}
   if not CONSTRAINTS:
-    return ["No structured constraints found."], coverage
-  if not os.path.isfile(METRICS_PATH):
-    return [
-        f"Missing {{METRICS_PATH}}: worker must record computed deliverable "
-        f"values (dict of applies_to -> {{value, unit}}) for spec verification."
-    ], coverage
-  try:
-    with open(METRICS_PATH, "r", encoding="utf-8") as fh:
-      metrics = json.load(fh)
-  except Exception as exc:
-    return [f"Invalid JSON in {{METRICS_PATH}}: {{exc}}"], coverage
-  if not isinstance(metrics, dict):
-    return [f"{{METRICS_PATH}} must be a JSON object."], coverage
+    return errors, coverage
+  metrics = None
+  metrics_err = None
+  if os.path.isfile(METRICS_PATH):
+    try:
+      with open(METRICS_PATH, "r", encoding="utf-8") as fh:
+        loaded = json.load(fh)
+      if isinstance(loaded, dict):
+        metrics = loaded
+      else:
+        metrics_err = f"{METRICS_PATH} must be a JSON object."
+    except Exception as exc:
+      metrics_err = f"Invalid JSON in {METRICS_PATH}: {exc}"
 
   for c in CONSTRAINTS:
     clause = c["clause"]
-    check_name = CLAUSE_CHECKS.get(clause)
-    if not check_name:
-      errors.append(f"Uncovered spec clause: {{clause}}")
-      continue
     key = c["applies_to"]
-    entry = metrics.get(key)
-    if not isinstance(entry, dict) or "value" not in entry:
-      errors.append(
-          f"[{{clause}} -> {{check_name}}] Missing metric {{key!r}} in {{METRICS_PATH}}"
-      )
-      coverage[clause] = "MISSING_METRIC"
-      continue
+    check_name = CLAUSE_CHECKS.get(f"{clause}|{key}", "check")
+    source_ref = (c.get("source_ref") or "").strip()
+    raw_val = None
+    raw_unit = c["unit"]
+
+    if source_ref:
+      if _dext is None:
+        errors.append(f"[{clause} -> {check_name}] deliverable_extractors unavailable for {source_ref}")
+        coverage[clause] = "ERROR"
+        continue
+      try:
+        raw_val, ext_unit = _dext.extract_from_source_ref(source_ref)
+        if ext_unit:
+          raw_unit = ext_unit
+      except Exception as exc:
+        errors.append(f"[{clause} -> {check_name}] Failed extracting {source_ref}: {exc}")
+        coverage[clause] = "MISSING_METRIC"
+        continue
+    else:
+      if metrics is None:
+        if metrics_err:
+          errors.append(f"[{clause} -> {check_name}] {metrics_err}")
+        else:
+          template = write_template()
+          errors.append(
+              f"[{clause} -> {check_name}] Missing {METRICS_PATH} (and no source_ref). "
+              f"Required keys are in {template}."
+          )
+        coverage[clause] = "MISSING_METRIC"
+        continue
+      entry = metrics.get(key)
+      if not isinstance(entry, dict) or "value" not in entry:
+        errors.append(
+            f"[{clause} -> {check_name}] Missing metric {key!r} in "
+            f"{METRICS_PATH} (expected {c['operator']} {c['threshold']} "
+            f"{c['unit']})"
+        )
+        coverage[clause] = "MISSING_METRIC"
+        continue
+      if entry.get("value") is None:
+        errors.append(
+            f"[{clause} -> {check_name}] Metric {key!r} is null; fill in the "
+            f"computed value in {METRICS_PATH}"
+        )
+        coverage[clause] = "MISSING_METRIC"
+        continue
+      raw_val = entry["value"]
+      raw_unit = str(entry.get("unit") or c["unit"])
+
     try:
       actual_norm = to_normalized(
-          float(entry["value"]),
-          str(entry.get("unit") or c["unit"]),
+          float(raw_val),
+          raw_unit,
           c["normalized_unit"],
       )
       target_norm = float(c["normalized_value"])
       if not OPS[c["operator"]](actual_norm, target_norm):
         errors.append(
-            f"[{{clause}} -> {{check_name}}] {{c['quantity']}} ({{key}}): "
-            f"{{actual_norm:.6g}} {{c['normalized_unit']}} fails "
-            f"{{c['operator']}} {{target_norm:.6g}} {{c['normalized_unit']}} "
-            f"(spec: {{c['threshold']}} {{c['unit']}})"
+            f"[{clause} -> {check_name}] {c['quantity']} ({key}): "
+            f"{actual_norm:.6g} {c['normalized_unit']} fails "
+            f"{c['operator']} {target_norm:.6g} {c['normalized_unit']} "
+            f"(spec: {c['threshold']} {c['unit']})"
         )
         coverage[clause] = "FAIL"
       else:
         coverage[clause] = "PASS"
     except Exception as exc:
-      errors.append(f"[{{clause}} -> {{check_name}}] Evaluation error: {{exc}}")
+      errors.append(f"[{clause} -> {check_name}] Evaluation error: {exc}")
       coverage[clause] = "ERROR"
   return errors, coverage
 
 
-def main() -> int:
+def main():
   errors = check_deliverables()
   c_errors, coverage = check_constraints()
   errors.extend(c_errors)
-  uncovered = [c["clause"] for c in CONSTRAINTS if c["clause"] not in CLAUSE_CHECKS]
-  if uncovered:
-    errors.append(f"Uncovered clauses: {{uncovered}}")
-  print(json.dumps({{"passed": not errors, "errors": errors, "coverage": coverage}}))
+  print(json.dumps({
+      "passed": not errors,
+      "errors": errors,
+      "coverage": coverage,
+  }))
   return 0 if not errors else 1
 
 
@@ -406,31 +748,91 @@ if __name__ == "__main__":
 '''
 
 
-def audit_spec_coverage(
+def generate_verify_script(
+    constraints: list[Constraint], deliverables: list[str]
+) -> str:
+  """Generates an executable, traceable `/tmp/verify_spec.py`."""
+  serialized = [asdict(c) for c in constraints]
+  unit_tables = _unit_family_table(constraints)
+  clause_map = {
+      f"{c.clause}|{c.applies_to}": (
+          f"check_{idx:03d}_"
+          f"{re.sub(r'[^a-z0-9]+', '_', c.applies_to.lower()).strip('_') or 'req'}"
+      )
+      for idx, c in enumerate(constraints, start=1)
+  }
+  return (
+      _SCRIPT_TEMPLATE.replace(
+          "__DELIVERABLES__", json.dumps(deliverables, indent=2)
+      )
+      .replace("__CONSTRAINTS__", json.dumps(serialized, indent=2))
+      .replace("__UNIT_FACTORS__", json.dumps(unit_tables, indent=2))
+      .replace("__CLAUSE_CHECKS__", json.dumps(clause_map, indent=2))
+  )
+
+
+def spec_prompt_section(constraints: list[Constraint]) -> str:
+  """Formats the constraint table the worker needs to emit metrics."""
+  if not constraints:
+    return ""
+  lines = [
+      "The harness generated `/tmp/verify_spec.py` from the constraints below "
+      "and froze its SHA-256.",
+      "It reads `/tmp/deliverable_metrics.json`, a JSON object keyed by "
+      "`applies_to`:",
+      '  {"<applies_to>": {"value": <number>, "unit": "<unit>"}}',
+      "Emit that file from the same Python code that writes each deliverable; "
+      "do not hand-enter values.",
+      "",
+      "| applies_to | quantity | requirement | clause |",
+      "|---|---|---|---|",
+  ]
+  for c in constraints:
+    quantity = c.quantity.replace("|", "/")
+    clause = c.clause.replace("|", "/")
+    lines.append(
+        f"| `{c.applies_to}` | {quantity} | "
+        f"{c.operator} {c.threshold:g} {c.unit} | {clause} |"
+    )
+  lines.append("")
+  lines.append(
+      "If `/tmp/deliverable_metrics.json` is missing, the gate writes a "
+      "template with every required key to "
+      "`/tmp/deliverable_metrics.template.json`."
+  )
+  return "\n".join(lines)
+
+
+def audit_generated_script(
     constraints: list[Constraint], script_text: str
 ) -> tuple[bool, list[str]]:
-  """Verifies syntax, non-trivial assertions, and 100% clause coverage."""
+  """Sanity-checks the generated script (not a claim of spec coverage)."""
   issues: list[str] = []
   if not constraints:
-    issues.append("No structured spec constraints were extracted or declared.")
+    return False, ["No structured spec constraints were extracted or declared."]
   if not script_text or not script_text.strip():
-    issues.append("Verification script is empty or missing.")
-    return False, issues
+    return False, ["Verification script is empty or missing."]
   try:
     tree = ast.parse(script_text)
   except SyntaxError as exc:
-    issues.append(f"Verification script syntax error: {exc}")
-    return False, issues
+    return False, [f"Verification script syntax error: {exc}"]
 
-  has_op_or_assert = any(
-      isinstance(node, (ast.Assert, ast.Compare)) for node in ast.walk(tree)
-  )
-  if not has_op_or_assert and "OPS[" not in script_text:
-    issues.append("Verification script contains no real comparison/assertion logic.")
-
-  for c in constraints:
-    if c.clause not in script_text:
-      issues.append(f"Uncovered spec clause in verify_spec.py: {c.clause}")
+  names = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name)}
+  functions = {n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+  required = {
+      "CONSTRAINTS", "DELIVERABLES", "UNIT_FACTORS",
+      "check_constraints", "check_deliverables", "main",
+  }
+  missing = required - (names | functions)
+  if missing:
+    issues.append("generated script is missing: " + ", ".join(sorted(missing)))
+  if not any(isinstance(n, ast.Compare) for n in ast.walk(tree)):
+    issues.append("generated script contains no comparison logic")
+  for constraint in constraints:
+    if not constraint.clause or not constraint.applies_to:
+      issues.append(
+          f"constraint {constraint.quantity!r} has no clause or applies_to"
+      )
   return not issues, issues
 
 

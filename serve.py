@@ -1196,10 +1196,21 @@ PYEOF"""
       return ""
     with open(extractor_path, "rb") as fh:
       encoded = base64.b64encode(fh.read()).decode("ascii")
+    dext_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "deliverable_extractors.py"
+    )
+    dext_snippet = ""
+    if os.path.isfile(dext_path):
+      with open(dext_path, "rb") as fh:
+        dext_encoded = base64.b64encode(fh.read()).decode("ascii")
+      dext_snippet = (
+          f"open('/tmp/deliverable_extractors.py', 'wb').write(base64.b64decode('{dext_encoded}'))\n"
+      )
     cmd = (
         "python3 - <<'PYEOF'\n"
         "import base64\n"
         f"open('/tmp/ple_extract.py', 'wb').write(base64.b64decode('{encoded}'))\n"
+        f"{dext_snippet}"
         "PYEOF\n"
         f"python3 /tmp/ple_extract.py --inventory {json.dumps(self.session.workdir)}"
     )

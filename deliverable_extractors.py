@@ -1,0 +1,260 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Deterministic metric extractors and sanity checks for PLE deliverables."""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import urllib.parse
+import xml.etree.ElementTree as ET
+import zipfile
+from typing import Any
+
+XLSX_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
+PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|NaN)\b")
+
+
+def _opt_import(name: str) -> Any:
+  try:
+    return __import__(name)
+  except Exception:
+    return None
+
+
+def _parse_number(val: Any) -> float:
+  if isinstance(val, (int, float)) and not isinstance(val, bool):
+    return float(val)
+  m = re.search(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", str(val).replace(",", ""))
+  if not m:
+    raise ValueError(f"No numeric value found in {val!r}")
+  return float(m.group(0))
+
+
+def _extract_xlsx(path: str, fragment: str, query: dict[str, list[str]]) -> tuple[float, str | None]:
+  openpyxl = _opt_import("openpyxl")
+  if openpyxl is None:
+    raise RuntimeError("openpyxl not installed in task container")
+  wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+  try:
+    if "!" in fragment:
+      sheet_name, cell_ref = fragment.split("!", 1)
+      ws = wb[sheet_name] if sheet_name else wb.active
+      val = ws[cell_ref].value
+      if val is None:
+        raise ValueError(f"Empty cell {sheet_name}!{cell_ref} in {path}")
+      return _parse_number(val), None
+    ws = wb[fragment] if fragment else wb.active
+    row_q = (query.get("row") or [""])[0].strip().lower()
+    col_q = (query.get("col") or [""])[0].strip().lower()
+    rows = list(ws.iter_rows(values_only=True))
+    if not rows:
+      raise ValueError(f"Empty sheet in {path}")
+    col_idx = None
+    if col_q:
+      for r in rows[:5]:
+        for idx, cell in enumerate(r):
+          if cell is not None and col_q in str(cell).strip().lower():
+            col_idx = idx
+            break
+        if col_idx is not None:
+          break
+    for r in rows:
+      joined = " ".join(str(c) for c in r if c is not None).lower()
+      if row_q and row_q in joined:
+        if col_idx is not None and col_idx < len(r) and r[col_idx] is not None:
+          return _parse_number(r[col_idx]), None
+        for cell in reversed(r):
+          if cell is not None:
+            try:
+              return _parse_number(cell), None
+            except ValueError:
+              continue
+    raise ValueError(f"Row {row_q!r} / col {col_q!r} not found in {path}")
+  finally:
+    wb.close()
+
+
+def _extract_json(path: str, fragment: str) -> tuple[float, str | None]:
+  with open(path, "r", encoding="utf-8") as fh:
+    cur: Any = json.load(fh)
+  unit: str | None = None
+  for part in [p for p in fragment.split(".") if p]:
+    if isinstance(cur, list) and part.isdigit():
+      cur = cur[int(part)]
+    elif isinstance(cur, dict) and part in cur:
+      cur = cur[part]
+    else:
+      raise KeyError(f"JSON path {fragment!r} missing {part!r} in {path}")
+  if isinstance(cur, dict) and "value" in cur:
+    unit = str(cur.get("unit") or "") or None
+    cur = cur["value"]
+  return _parse_number(cur), unit
+
+
+def _extract_csv(path: str, query: dict[str, list[str]]) -> tuple[float, str | None]:
+  row_q = (query.get("row") or [""])[0].strip().lower()
+  col_q = (query.get("col") or [""])[0].strip().lower()
+  with open(path, "r", encoding="utf-8", newline="") as fh:
+    rows = list(csv.reader(fh))
+  if not rows:
+    raise ValueError(f"Empty CSV: {path}")
+  headers = [h.strip().lower() for h in rows[0]]
+  col_idx = headers.index(col_q) if col_q in headers else None
+  for r in rows[1:]:
+    if not row_q or any(row_q in c.lower() for c in r):
+      target = r[col_idx] if (col_idx is not None and col_idx < len(r)) else r[-1]
+      return _parse_number(target), None
+  raise ValueError(f"CSV row {row_q!r} / col {col_q!r} not found in {path}")
+
+
+def _read_pdf_text(path: str) -> str:
+  pypdf = _opt_import("pypdf") or _opt_import("PyPDF2")
+  if pypdf is not None:
+    reader = pypdf.PdfReader(path)
+    return "\n".join((p.extract_text() or "") for p in reader.pages)
+  fitz = _opt_import("fitz")
+  if fitz is not None:
+    doc = fitz.open(path)
+    try:
+      return "\n".join(page.get_text() for page in doc)
+    finally:
+      doc.close()
+  raise RuntimeError("Neither pypdf nor PyMuPDF installed in task container")
+
+
+def _read_docx_text(path: str) -> str:
+  docx = _opt_import("docx")
+  if docx is not None:
+    d = docx.Document(path)
+    parts = [p.text for p in d.paragraphs if p.text]
+    for tbl in d.tables:
+      for row in tbl.rows:
+        parts.append(" | ".join(c.text.strip() for c in row.cells))
+    return "\n".join(parts)
+  with zipfile.ZipFile(path, "r") as zf:
+    root = ET.fromstring(zf.read("word/document.xml"))
+  return " ".join(t.text for t in root.iter() if t.text)
+
+
+def _extract_regex(text: str, query: dict[str, list[str]], path: str) -> tuple[float, str | None]:
+  pattern = (query.get("regex") or [""])[0]
+  if not pattern:
+    raise ValueError(f"Missing ?regex=... in source_ref for {path}")
+  m = re.search(pattern, text, re.IGNORECASE | re.MULTILINE)
+  if not m:
+    raise ValueError(f"Pattern {pattern!r} not matched in {path}")
+  val = _parse_number(m.group(1) if m.lastindex and m.lastindex >= 1 else m.group(0))
+  unit = m.group(2).strip() if m.lastindex and m.lastindex >= 2 and m.group(2) else None
+  return val, unit
+
+
+def _extract_ifc(path: str, fragment: str, query: dict[str, list[str]]) -> tuple[float, str | None]:
+  ifcopenshell = _opt_import("ifcopenshell")
+  if ifcopenshell is None:
+    raise RuntimeError("ifcopenshell not installed in task container")
+  model = ifcopenshell.open(path)
+  entity_type = fragment or "IfcProduct"
+  pset_prop = next(iter(query.keys()), "")
+  if "." not in pset_prop:
+    raise ValueError(f"IFC query must be ?PsetName.PropName, got {pset_prop!r}")
+  pset_name, prop_name = pset_prop.split(".", 1)
+  for elem in model.by_type(entity_type):
+    for rel in getattr(elem, "IsDefinedBy", ()) or ():
+      pdef = getattr(rel, "RelatingPropertyDefinition", None)
+      if pdef and getattr(pdef, "Name", None) == pset_name:
+        for prop in getattr(pdef, "HasProperties", ()) or ():
+          if getattr(prop, "Name", None) == prop_name:
+            nv = getattr(prop, "NominalValue", None)
+            if nv is not None:
+              return _parse_number(getattr(nv, "wrappedValue", nv)), None
+  raise ValueError(f"IFC property {pset_name}.{prop_name} on {entity_type} not found in {path}")
+
+
+def _parse_query(raw_query: str) -> dict[str, list[str]]:
+  """Parses query pairs with percent-decoding while preserving literal `+` in regexes."""
+  out: dict[str, list[str]] = {}
+  for part in (raw_query or "").split("&"):
+    if not part:
+      continue
+    if "=" in part:
+      k, v = part.split("=", 1)
+    else:
+      k, v = part, ""
+    out.setdefault(urllib.parse.unquote(k), []).append(urllib.parse.unquote(v))
+  return out
+
+
+def extract_from_source_ref(source_ref: str) -> tuple[float, str | None]:
+  """Extracts `(numeric_value, optional_unit)` from a deliverable `source_ref` URI."""
+  parsed = urllib.parse.urlparse(source_ref)
+  scheme = parsed.scheme.lower()
+  path = f"/{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
+  if not os.path.isfile(path):
+    raise FileNotFoundError(f"Deliverable not found for source_ref: {path}")
+  query = _parse_query(parsed.query)
+  fragment = urllib.parse.unquote(parsed.fragment)
+  if scheme in ("xlsx", "xlsm"):
+    return _extract_xlsx(path, fragment, query)
+  if scheme == "json":
+    return _extract_json(path, fragment)
+  if scheme == "csv":
+    return _extract_csv(path, query)
+  if scheme == "pdf":
+    return _extract_regex(_read_pdf_text(path), query, path)
+  if scheme == "docx":
+    return _extract_regex(_read_docx_text(path), query, path)
+  if scheme == "ifc":
+    return _extract_ifc(path, fragment, query)
+  raise ValueError(f"Unsupported source_ref scheme: {scheme!r}")
+
+
+def sanity_check_deliverables(paths: list[str]) -> list[str]:
+  """Runs deterministic content sanity checks on `.xlsx`, `.pdf`, and `.ifc` deliverables."""
+  errors: list[str] = []
+  openpyxl = _opt_import("openpyxl")
+  ifcopenshell = _opt_import("ifcopenshell")
+  for path in paths:
+    if not os.path.isfile(path):
+      continue
+    ext = os.path.splitext(path)[1].lower()
+    if ext in (".xlsx", ".xlsm") and openpyxl is not None:
+      wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+      try:
+        for sheet in wb.sheetnames:
+          ws = wb[sheet]
+          for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+            for c_idx, val in enumerate(row, start=1):
+              if isinstance(val, str) and val.strip() in XLSX_ERRORS:
+                errors.append(f"Excel error {val.strip()} at {path}#{sheet}!R{r_idx}C{c_idx}")
+                break
+      finally:
+        wb.close()
+    elif ext == ".pdf":
+      try:
+        txt = _read_pdf_text(path)
+        if not txt.strip():
+          errors.append(f"PDF has no extractable text: {path}")
+        elif PLACEHOLDER_RE.search(txt):
+          errors.append(f"PDF contains placeholder text (TODO/TBD/NaN): {path}")
+      except RuntimeError:
+        pass
+    elif ext == ".ifc" and ifcopenshell is not None:
+      model = ifcopenshell.open(path)
+      if not model.by_type("IfcUnitAssignment"):
+        errors.append(f"IFC missing IfcUnitAssignment: {path}")
+  return errors
