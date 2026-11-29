@@ -1511,8 +1511,13 @@ PYEOF"""
           },
           {"role": "user", "content": f"{task}{env_section}{inv_section}"},
       ]
+      _tok_before_plan = self.prompt_tokens
       plan = await self.run_loop(
           plan_msgs, read_only, until(1.0 - PLAN_SHARE), final=False
+      )
+      await self.session.log(
+          f"[TOKENS:PLAN] prompt_tokens_after={self.prompt_tokens}"
+          f" delta_from_start={self.prompt_tokens - _tok_before_plan}"
       )
       await self.session.log(f"plan: {plan[:1000]}")
     spec_note = ""
@@ -1540,9 +1545,17 @@ PYEOF"""
         if total is not None and total < 300
         else (until(CHECK_SHARE) if total is not None else FINISH_MARGIN_SEC)
     )
+    _tok_before_work = self.prompt_tokens
     summary = await self.run_loop(work_msgs, self.tools, worker_margin, final=True)
+    await self.session.log(
+        f"[TOKENS:WORK] prompt_tokens_after={self.prompt_tokens}"
+        f" delta_from_plan_end={self.prompt_tokens - _tok_before_work}"
+    )
 
+    _fix_round = 0
+    _fix_round = 0
     for _ in range(MAX_FIX_ROUNDS):
+      _fix_round += 1
       verify_margin = until(CHECK_SHARE / 2)
       if not time_for(verify_margin):
         break
@@ -1562,8 +1575,13 @@ PYEOF"""
           },
           {"role": "user", "content": review},
       ]
+      _tok_before_verify = self.prompt_tokens
       verdict = await self.run_loop(
           verify_msgs, read_only, verify_margin, final=False
+      )
+      await self.session.log(
+          f"[TOKENS:VERIFY:{_fix_round}] prompt_tokens_after={self.prompt_tokens}"
+          f" delta={self.prompt_tokens - _tok_before_verify}"
       )
       await self.session.log(f"verifier: {verdict[:1000]}")
       if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
@@ -1620,6 +1638,9 @@ PYEOF"""
           )
           report, failures = await self.precheck_deliverables(plan, summary)
           await self.session.log(f"final gate after fix: {report[:800]}")
+    await self.session.log(
+        f"[TOKENS:TOTAL] final_prompt_tokens={self.prompt_tokens}"
+    )
     return summary or self.session.final_message
 
   async def run_loop(

@@ -1,7 +1,8 @@
 name: my-harness
-model_api: gemini/gemma-4-26b-a4b-it
-# To switch to a Google-sponsored model for submission, replace model_api with
-# google-cloud/<id> (see ple/docs/models.md) and remove model_base_url.
+model_api: openai-compatible/nvidia/nemotron-ultra-253b-v1:free
+model_base_url: https://openrouter.ai/api/v1
+# TEST MODEL — switch back to google-cloud/<id> for final submission.
+# Original dev model: gemini/gemma-4-26b-a4b-it (remove model_base_url for that)
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
