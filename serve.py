@@ -73,7 +73,6 @@ DIRECT_MCP_CHARS = 40_000
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
 FINISH_MARGIN_SEC = 180
-PLAN_SHARE = 0.10
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
@@ -144,66 +143,44 @@ client = openai.AsyncOpenAI(
     timeout=900,
 )
 
-PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container. Your tools act \
-inside it: bash (starts in {workdir}), read_file, and view_image (for .png/.jpg drawings and diagrams). The container has no internet access.{mcp}
-
-A file inventory (flagging addenda/RFIs/bulletins/revisions/specs) and `/tmp/ple_extract.py` are available in the \
-container. Use `python3 /tmp/ple_extract.py --extract <file>` to inspect PDF, DOCX, XLSX, IFC, DXF, and text files \
-cleanly, and `view_image` to inspect PNG/JPG engineering drawings directly instead of decoding pixels in Python. \
-Inspect the task's files with your tools, but do NOT create or modify any project file in {workdir} and do NOT write \
-implementation scripts or `output/` deliverables (leave all coding and file generation to the engineer). Start by \
-scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, or errata documents so that \
-newer revisions/addenda explicitly supersede base specifications or drawings.
-
-Before giving your final plan, write `/tmp/spec_constraints.json` (using bash, without modifying {workdir}) as a JSON object: \
-`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>"}}]}}` \
-encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. The harness will \
-normalize units, generate `/tmp/verify_spec.py`, freeze its SHA-256 hash, and enforce it deterministically. Each \
-`applies_to` must be a short machine-safe key (e.g. `concrete_compressive_strength`) and must be the exact key the \
-worker reports in `/tmp/deliverable_metrics.json`; include every constraint you want enforced.
-
-Then reply immediately with a concise, actionable plan (keep planning brief — you have at most 10 turns) covering:
-1. Governing documents and revision/addendum precedence (explicitly listing any addenda, RFIs, bulletins, or revised \
-drawings/specs that supersede earlier/base documents).
-2. Every required deliverable with its exact path, filename, and format.
-3. Key engineering data, units (e.g. kV/V, psf/psi/kips, metric/imperial), and constraints from the governing files.
-4. The calculation/generation method (always compute with Python using the available libraries/CLI tools in the \
-container, and produce real binary/office/IFC/CAD files with code).
-5. Concrete verification checks (including `/tmp/verify_spec.py`) for each deliverable."""
-
 WORKER = """You are an expert engineer working on a task in a Linux container. Your tools act inside it: bash (it \
-starts in {workdir}), read_file, write_file and edit_file. The container has no internet access.{mcp}
+starts in {workdir}), read_file, view_image (for .png/.jpg drawings and diagrams), write_file and edit_file. The \
+container has no internet access.{mcp}
 
-A plan for the task follows the instruction; use it, and correct it where the files show it is wrong.
+A file inventory (flagging addenda/RFIs/bulletins/revisions/specs) and `/tmp/ple_extract.py` are provided.
 How to work:
+- Start by scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, or errata \
+documents so that newer revisions/addenda explicitly supersede base specs or drawings. Use \
+`python3 /tmp/ple_extract.py --extract <file>` for PDF, DOCX, XLSX, IFC, DXF, and text files, and `view_image` \
+for PNG/JPG engineering drawings instead of decoding pixels in Python.
+- Before or alongside building deliverables, write `/tmp/spec_constraints.json` as a JSON object: \
+`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>"}}]}}` \
+encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. After this \
+stage, the harness CI gate normalizes units, generates `/tmp/verify_spec.py`, and freezes its SHA-256 hash.
 - Work in small, verified steps. Compute numbers with Python rather than by hand, and double-check units.
-- When the task says how the result is checked (a time limit, a format, a test), check it that way yourself.
-- When `/tmp/verify_spec.py` is present (read-only and SHA-256 verified), write computed deliverable metrics to \
-`/tmp/deliverable_metrics.json` (`{{"<applies_to>": {{"value": <number>, "unit": "<unit>"}}}}`) and run `python3 /tmp/verify_spec.py` \
-as your mandatory acceptance test; do NOT modify or delete `/tmp/verify_spec.py`. When a `## Spec Constraints` section \
-follows, it lists every required `applies_to` key; if the metrics file is missing, running the script writes \
-`/tmp/deliverable_metrics.template.json` with those keys. Emit the metrics from the same code that writes each \
-deliverable, not by hand.
-- Write each deliverable exactly where, under the exact name, and in the format the task asks for. Write it early, then \
-improve it.
-- Produce office and binary formats (docx, xlsx, pdf, ifc, zip, ...) with code, such as python3 and the libraries in the \
-container, so they are real files of that format.
+- Write computed deliverable metrics to `/tmp/deliverable_metrics.json` \
+(`{{"<applies_to>": {{"value": <number>, "unit": "<unit>"}}}}`) from the same code that writes each deliverable, not by \
+hand. If `/tmp/verify_spec.py` is already present (read-only and SHA-256 verified), run `python3 /tmp/verify_spec.py` \
+as your acceptance test; do NOT modify or delete it.
+- Write each deliverable exactly where, under the exact name, and in the format the task asks for. Produce office and \
+binary formats (docx, xlsx, pdf, ifc, zip, ...) with Python so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
 When the work is done, answer without calling a tool: a short summary of what you delivered (the exact path of each \
 file) and the key results. That answer is graded together with your files."""
 
-VERIFIER = """You are an independent engineering verifier checking a colleague's work in a Linux container. Your tools \
-act inside it: bash (starts in {workdir}) and read_file. Do NOT create or modify any file.{mcp}
+VERIFIER = """You are an independent engineering verifier (CI/CD review stage) checking a colleague's work in a Linux \
+container. Your tools act inside it: bash (starts in {workdir}), read_file, and view_image. Do NOT create or modify \
+any file.{mcp}
 
-You are given the task, the plan, the engineer's summary, and any deterministic deliverable pre-check results. Open \
-every deliverable at its exact required path (you may use `python3 /tmp/ple_extract.py --extract <file>`) and verify:
+You are given the task, the engineer's summary, and the deterministic CI gate results. Open every deliverable at its \
+exact required path (you may use `python3 /tmp/ple_extract.py --extract <file>` or `view_image`) and verify:
 1. Path, filename, and real file format (e.g. valid xlsx/docx/pdf/ifc/zip, not plain text or empty). Any failure in \
-the deterministic pre-check must be investigated and included as a gap unless proven false.
-2. If `/tmp/verify_spec.py` exists, run `python3 /tmp/verify_spec.py` and audit it against the raw spec and addenda. \
-The harness generated and froze this script; do NOT edit it. Report any governing constraint it misses or checks \
-incorrectly as a gap.
+the deterministic CI gate must be investigated and included as a gap unless proven false.
+2. Audit `/tmp/spec_constraints.json` and `/tmp/verify_spec.py` against the governing specs, drawings, and addenda, \
+and run `python3 /tmp/verify_spec.py`. Do NOT edit `/tmp/verify_spec.py`. Report any governing constraint omitted, \
+weakened, or failing as a gap.
 3. Completeness against every requirement in the task (including governing revisions/addenda).
 4. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
 
@@ -1511,38 +1488,13 @@ PYEOF"""
         else ""
     )
 
-    plan = ""
-    spec_note = ""
-    if total is None or total >= 300:
-      plan_msgs = [
-          {
-              "role": "system",
-              "content": PLANNER.format(workdir=self.session.workdir, mcp=mcp),
-          },
-          {"role": "user", "content": f"{task}{env_section}{inv_section}"},
-      ]
-      _tok_before_plan = self.prompt_tokens
-      plan_deadline = min(300.0, total * PLAN_SHARE) if total is not None else None
-      plan_margin = (
-          (total - plan_deadline)
-          if (total is not None and plan_deadline is not None)
-          else until(1.0 - PLAN_SHARE)
-      )
-      plan = await self.run_loop(
-          plan_msgs, read_only, plan_margin, final=False, max_turns=10
-      )
-      await self.session.log(
-          f"[TOKENS:PLAN] prompt_tokens_after={self.prompt_tokens}"
-          f" delta_from_start={self.prompt_tokens - _tok_before_plan}"
-      )
-      await self.session.log(f"plan: {plan[:1000]}")
+    # Stage 0: initial deterministic spec parse (0 LLM tokens)
     spec_note = ""
     if self.session.time_left() is None or self.session.time_left() >= 180:
-      spec_note = await self.build_and_freeze_spec_suite(task, plan)
+      spec_note = await self.build_and_freeze_spec_suite(task, "")
 
-    worker_prompt = f"{task}{env_section}"
-    if plan:
-      worker_prompt = f"{worker_prompt}\n\n## Plan\n{plan}"
+    # Stage 1: Engineer / Build (single working context)
+    worker_prompt = f"{task}{env_section}{inv_section}"
     if spec_note:
       worker_prompt = f"{worker_prompt}\n\n## Spec Script Note\n{spec_note}"
     if self.spec_prompt:
@@ -1565,10 +1517,14 @@ PYEOF"""
     summary = await self.run_loop(work_msgs, self.tools, worker_margin, final=True)
     await self.session.log(
         f"[TOKENS:WORK] prompt_tokens_after={self.prompt_tokens}"
-        f" delta_from_plan_end={self.prompt_tokens - _tok_before_work}"
+        f" delta={self.prompt_tokens - _tok_before_work}"
     )
 
-    _fix_round = 0
+    # CI Gate: freeze spec_constraints.json written during Build before Verifier runs
+    if self.session.time_left() is None or self.session.time_left() >= 120:
+      await self.build_and_freeze_spec_suite(task, summary)
+
+    # Stage 2: Independent Verification + Fix Loop
     _fix_round = 0
     for _ in range(MAX_FIX_ROUNDS):
       _fix_round += 1
@@ -1576,12 +1532,12 @@ PYEOF"""
       if not time_for(verify_margin):
         break
       precheck_report, precheck_failures = await self.precheck_deliverables(
-          plan, summary
+          "", summary
       )
       await self.session.log(f"precheck: {precheck_report[:800]}")
       review = (
-          f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
-          f" summary\n{summary}\n\n## Deterministic Deliverable Pre-Check\n"
+          f"## Task\n{task}\n\n## The engineer's"
+          f" summary\n{summary}\n\n## Deterministic CI Gate\n"
           f"{precheck_report}"
       )
       verify_msgs = [
@@ -1604,7 +1560,7 @@ PYEOF"""
         if not precheck_failures:
           break
         verdict = (
-            "Deterministic deliverable pre-check failed:\n"
+            "Deterministic CI gate failed:\n"
             + "\n".join(f"- {f}" for f in precheck_failures)
         )
       fix_margin = (
@@ -1631,7 +1587,7 @@ PYEOF"""
     # for time, and once more after the last fix round.
     final_margin = until(CHECK_SHARE / 4)
     if time_for(final_margin):
-      report, failures = await self.precheck_deliverables(plan, summary)
+      report, failures = await self.precheck_deliverables("", summary)
       await self.session.log(f"final gate: {report[:800]}")
       if failures:
         fix_margin = (
@@ -1652,7 +1608,7 @@ PYEOF"""
               await self.run_loop(work_msgs, self.tools, fix_margin, final=True)
               or summary
           )
-          report, failures = await self.precheck_deliverables(plan, summary)
+          report, failures = await self.precheck_deliverables("", summary)
           await self.session.log(f"final gate after fix: {report[:800]}")
     await self.session.log(
         f"[TOKENS:TOTAL] final_prompt_tokens={self.prompt_tokens}"
