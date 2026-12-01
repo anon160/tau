@@ -152,7 +152,9 @@ How to work:
 - Start by scanning all filenames, directory trees, dates, and any revision, addendum, RFI, bulletin, or errata \
 documents so that newer revisions/addenda explicitly supersede base specs or drawings. Use \
 `python3 /tmp/ple_extract.py --extract <file>` for PDF, DOCX, XLSX, IFC, DXF, and text files, and `view_image` \
-for PNG/JPG engineering drawings instead of decoding pixels in Python.
+for PNG/JPG engineering drawings instead of decoding pixels in Python (to zoom in on dense PNG sheets, use \
+`python3 /tmp/ple_extract.py --crop <img.png> x1 y1 x2 y2 /tmp/crop.png` or `--tiles <img.png> /tmp/tiles --grid 2 2`, \
+then call `view_image` on the crops).
 - Before or alongside building deliverables, write `/tmp/spec_constraints.json` as a JSON object: \
 `{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>"}}]}}` \
 encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. After this \

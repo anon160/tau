@@ -17,10 +17,12 @@ import json
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", ".mypy_cache"}
 FLAG_RE = re.compile(
@@ -390,6 +392,201 @@ def extract_dxf(path: str, max_chars: int) -> tuple[str, str, str]:
     return "text-fallback", f"ERROR ({exc})", ""
 
 
+def _png_chunks(data: bytes):
+  """Yields `(chunk_type, chunk_data)` from raw PNG bytes."""
+  if data[:8] != b"\x89PNG\r\n\x1a\n":
+    raise ValueError("not a PNG file")
+  pos = 8
+  while pos + 12 <= len(data):
+    length = struct.unpack(">I", data[pos:pos + 4])[0]
+    ctype = data[pos + 4:pos + 8]
+    cdata = data[pos + 8:pos + 8 + length]
+    yield ctype, cdata
+    pos += 12 + length
+    if ctype == b"IEND":
+      break
+
+
+def extract_png_info(path: str) -> tuple[str, str, str]:
+  """Reads PNG dimensions, color type, and text chunks using stdlib only."""
+  with open(path, "rb") as fh:
+    data = fh.read()
+  width = height = bit_depth = color_type = 0
+  texts: list[str] = []
+  for ctype, cdata in _png_chunks(data):
+    if ctype == b"IHDR" and len(cdata) >= 13:
+      width, height, bit_depth, color_type = struct.unpack(">IIBB", cdata[:10])
+    elif ctype == b"tEXt" and b"\x00" in cdata:
+      k, v = cdata.split(b"\x00", 1)
+      texts.append(f"{k.decode('latin1')}: {v.decode('latin1', 'replace')}")
+  ctypes = {0: "Grayscale", 2: "RGB", 3: "Indexed", 4: "Gray+Alpha", 6: "RGBA"}
+  lines = [
+      f"Dimensions: {width}x{height} px",
+      f"Format: {ctypes.get(color_type, str(color_type))}, {bit_depth}-bit",
+  ]
+  if texts:
+    lines.append("Metadata: " + "; ".join(texts))
+  lines.append(
+      f"Inspect visually with view_image(path={path!r}), or crop a region with:"
+      f"\n  python3 /tmp/ple_extract.py --crop {path} x1 y1 x2 y2 /tmp/crop.png"
+      f"\n  python3 /tmp/ple_extract.py --tiles {path} /tmp/tiles --grid 2 2"
+  )
+  return "png_stdlib", "OK", "\n".join(lines)
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+  p = a + b - c
+  pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+  if pa <= pb and pa <= pc:
+    return a
+  return b if pb <= pc else c
+
+
+def _read_png_rows(path: str) -> tuple[int, int, int, int, list[bytes]]:
+  """Decodes an 8-bit non-interlaced PNG into `(w, h, color_type, bpp, rows)`."""
+  with open(path, "rb") as fh:
+    data = fh.read()
+  w = h = bit_depth = color_type = interlace = 0
+  idat = bytearray()
+  for ctype, cdata in _png_chunks(data):
+    if ctype == b"IHDR":
+      w, h, bit_depth, color_type, _, _, interlace = struct.unpack(
+          ">IIBBBBB", cdata[:13]
+      )
+    elif ctype == b"IDAT":
+      idat.extend(cdata)
+  channels = {0: 1, 2: 3, 4: 2, 6: 4}.get(color_type)
+  if bit_depth != 8 or interlace != 0 or channels is None:
+    raise ValueError(
+        f"unsupported PNG mode (bit_depth={bit_depth}, color_type={color_type},"
+        f" interlace={interlace}); install Pillow or convert"
+    )
+  raw = zlib.decompress(bytes(idat))
+  stride = w * channels
+  rows: list[bytes] = []
+  prev = bytearray(stride)
+  pos = 0
+  for _ in range(h):
+    flt = raw[pos]
+    pos += 1
+    scan = raw[pos:pos + stride]
+    pos += stride
+    cur = bytearray(stride)
+    if flt == 0:
+      cur[:] = scan
+    elif flt == 1:
+      for i in range(stride):
+        a = cur[i - channels] if i >= channels else 0
+        cur[i] = (scan[i] + a) & 0xFF
+    elif flt == 2:
+      for i in range(stride):
+        cur[i] = (scan[i] + prev[i]) & 0xFF
+    elif flt == 3:
+      for i in range(stride):
+        a = cur[i - channels] if i >= channels else 0
+        cur[i] = (scan[i] + ((a + prev[i]) >> 1)) & 0xFF
+    elif flt == 4:
+      for i in range(stride):
+        a = cur[i - channels] if i >= channels else 0
+        b = prev[i]
+        c = prev[i - channels] if i >= channels else 0
+        cur[i] = (scan[i] + _paeth(a, b, c)) & 0xFF
+    else:
+      raise ValueError(f"unsupported PNG filter {flt}")
+    rows.append(bytes(cur))
+    prev = cur
+  return w, h, color_type, channels, rows
+
+
+def _png_chunk(ctype: bytes, cdata: bytes) -> bytes:
+  return (
+      struct.pack(">I", len(cdata))
+      + ctype
+      + cdata
+      + struct.pack(">I", zlib.crc32(ctype + cdata) & 0xFFFFFFFF)
+  )
+
+
+def _write_png_rows(
+    out_path: str, w: int, h: int, color_type: int, rows: list[bytes]
+) -> None:
+  os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+  ihdr = struct.pack(">IIBBBBB", w, h, 8, color_type, 0, 0, 0)
+  raw = b"".join(b"\x00" + r for r in rows)
+  idat = zlib.compress(raw, 6)
+  with open(out_path, "wb") as fh:
+    fh.write(b"\x89PNG\r\n\x1a\n")
+    fh.write(_png_chunk(b"IHDR", ihdr))
+    fh.write(_png_chunk(b"IDAT", idat))
+    fh.write(_png_chunk(b"IEND", b""))
+
+
+def _pil_image():
+  """Imports `PIL.Image` if Pillow is installed, else `None`."""
+  try:
+    from PIL import Image  # type: ignore
+    return Image
+  except Exception:
+    return None
+
+
+def crop_png(
+    path: str, x1: int, y1: int, x2: int, y2: int, out_path: str
+) -> str:
+  """Crops `path` to `[x1:x2, y1:y2]` and writes `out_path`."""
+  pil_img = _pil_image()
+  if pil_img is not None:
+    im = pil_img.open(path)
+    w, h = im.size
+    x1c, y1c = max(0, min(x1, w)), max(0, min(y1, h))
+    x2c, y2c = max(x1c + 1, min(x2, w)), max(y1c + 1, min(y2, h))
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    im.crop((x1c, y1c, x2c, y2c)).save(out_path)
+    return f"Cropped {path} ({w}x{h}) -> {out_path} [{x1c}:{x2c}, {y1c}:{y2c}] ({x2c-x1c}x{y2c-y1c})"
+
+  w, h, ctype, ch, rows = _read_png_rows(path)
+  x1c, y1c = max(0, min(x1, w)), max(0, min(y1, h))
+  x2c, y2c = max(x1c + 1, min(x2, w)), max(y1c + 1, min(y2, h))
+  cropped = [row[x1c * ch:x2c * ch] for row in rows[y1c:y2c]]
+  _write_png_rows(out_path, x2c - x1c, y2c - y1c, ctype, cropped)
+  return f"Cropped {path} ({w}x{h}) -> {out_path} [{x1c}:{x2c}, {y1c}:{y2c}] ({x2c-x1c}x{y2c-y1c})"
+
+
+def tile_png(
+    path: str, out_dir: str, grid_rows: int = 2, grid_cols: int = 2
+) -> str:
+  """Splits `path` into overlapping `grid_rows x grid_cols` PNG tiles."""
+  os.makedirs(out_dir, exist_ok=True)
+  stem = os.path.splitext(os.path.basename(path))[0]
+  pil_img = _pil_image()
+  if pil_img is not None:
+    im = pil_img.open(path)
+    w, h = im.size
+    rows_data = None
+    ctype = ch = 0
+  else:
+    w, h, ctype, ch, rows_data = _read_png_rows(path)
+
+  lines = [f"Tiled {path} ({w}x{h}) into {grid_rows}x{grid_cols} in {out_dir}:"]
+  cw, ch_px = w / grid_cols, h / grid_rows
+  pad_x, pad_y = int(cw * 0.08), int(ch_px * 0.08)
+  for r in range(grid_rows):
+    for c in range(grid_cols):
+      x1 = max(0, int(c * cw) - pad_x)
+      y1 = max(0, int(r * ch_px) - pad_y)
+      x2 = min(w, int((c + 1) * cw) + pad_x)
+      y2 = min(h, int((r + 1) * ch_px) + pad_y)
+      out_path = os.path.join(out_dir, f"{stem}_r{r}_c{c}.png")
+      if pil_img is not None:
+        im.crop((x1, y1, x2, y2)).save(out_path)
+      else:
+        assert rows_data is not None
+        cropped = [row[x1 * ch:x2 * ch] for row in rows_data[y1:y2]]
+        _write_png_rows(out_path, x2 - x1, y2 - y1, ctype, cropped)
+      lines.append(f"  {out_path}: x=[{x1},{x2}] y=[{y1},{y2}] ({x2-x1}x{y2-y1})")
+  return "\n".join(lines)
+
+
 def extract_file(path: str, max_chars: int = 60000) -> str:
   """Extracts structured content from `path` without crashing."""
   if not os.path.exists(path):
@@ -446,6 +643,8 @@ def extract_file(path: str, max_chars: int = 60000) -> str:
       with open(path, "r", encoding="utf-8", errors="replace") as fh:
         raw = fh.read()
       body = truncate(f"Root: {root.tag} (children={len(root)})\n{raw}", max_chars)
+    elif ext == ".png":
+      method, status, body = extract_png_info(path)
     else:
       with open(path, "rb") as fh:
         sample = fh.read(4096)
@@ -471,13 +670,32 @@ def main() -> int:
   group = parser.add_mutually_exclusive_group(required=True)
   group.add_argument("--inventory", metavar="WORKDIR", help="Scan workdir files")
   group.add_argument("--extract", metavar="FILE", help="Extract file content")
+  group.add_argument(
+      "--crop",
+      nargs=6,
+      metavar=("FILE", "X1", "Y1", "X2", "Y2", "OUT"),
+      help="Crop PNG rectangle [x1:x2, y1:y2] to OUT",
+  )
+  group.add_argument(
+      "--tiles",
+      nargs=2,
+      metavar=("FILE", "OUT_DIR"),
+      help="Split PNG into overlapping grid tiles in OUT_DIR",
+  )
   parser.add_argument("--max-chars", type=int, default=60000)
+  parser.add_argument("--grid", nargs=2, type=int, default=[2, 2], metavar=("ROWS", "COLS"))
   args = parser.parse_args()
 
   if args.inventory:
     print(run_inventory(args.inventory))
-  else:
+  elif args.extract:
     print(extract_file(args.extract, max_chars=args.max_chars))
+  elif args.crop:
+    src, x1, y1, x2, y2, out_p = args.crop
+    print(crop_png(src, int(x1), int(y1), int(x2), int(y2), out_p))
+  else:
+    src, out_dir = args.tiles
+    print(tile_png(src, out_dir, grid_rows=args.grid[0], grid_cols=args.grid[1]))
   return 0
 
 
