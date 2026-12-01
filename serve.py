@@ -1711,6 +1711,14 @@ PYEOF"""
         self.messages.append(
             {"role": "tool", "tool_call_id": call["id"], "content": result}
         )
+      left = self.session.time_left()
+      if left is not None:
+        step_left = max(0, int((left - self.finish_margin) // 60))
+        note = f"\n[{step_left} minutes left for this step]"
+        if isinstance(self.messages[-1]["content"], list):
+          self.messages[-1]["content"].append({"type": "text", "text": note.strip()})
+        else:
+          self.messages[-1]["content"] += note
       if self.pending_images:
         img_parts: list[dict[str, Any]] = [
             {"type": "text", "text": "Attached image(s) from view_image:"}
@@ -1722,10 +1730,6 @@ PYEOF"""
           )
         self.messages.append({"role": "user", "content": img_parts})
         self.pending_images.clear()
-      left = self.session.time_left()
-      if left is not None:
-        step_left = max(0, int((left - self.finish_margin) // 60))
-        self.messages[-1]["content"] += f"\n[{step_left} minutes left for this step]"
       if self.prompt_tokens > self.compact_at():
         await self.compact()
 
