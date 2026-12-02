@@ -921,6 +921,7 @@ class Agent:
     self.finish_margin = FINISH_MARGIN_SEC
     self.verify_spec_sha256: str = ""
     self.verify_spec_bytes: bytes = b""
+    self.frozen_constraint_count: int = 0
     self.spec_gate_error: str = ""
     self.spec_prompt: str = ""
     self.pending_images: list[tuple[str, str, str]] = []
@@ -1216,7 +1217,9 @@ PYEOF"""
       return ""
     return (result.get("output") or "").strip()
 
-  async def build_and_freeze_spec_suite(self, task: str, plan: str) -> str:
+  async def build_and_freeze_spec_suite(
+      self, task: str, plan: str, upgrade_only: bool = False
+  ) -> str:
     """Builds, audits, installs, and SHA-256-freezes `/tmp/verify_spec.py`.
 
     Planner JSON in `/tmp/spec_constraints.json` is authoritative. Regex
@@ -1277,6 +1280,8 @@ PYEOF"""
         pass
 
     if not constraints:
+      if upgrade_only:
+        return ""
       self.spec_gate_error = ""
       self.spec_prompt = ""
       note = (
@@ -1286,6 +1291,9 @@ PYEOF"""
       )
       await self.session.log(f"verify_spec gate: {note}")
       return note
+
+    if upgrade_only and len(constraints) <= self.frozen_constraint_count:
+      return ""
 
     script_text = spec_constraints.generate_verify_script(
         constraints, deliverables
@@ -1316,6 +1324,7 @@ PYEOF"""
       await self.session.log(f"verify_spec gate: {self.spec_gate_error}")
       return self.spec_gate_error
 
+    self.frozen_constraint_count = len(constraints)
     note = (
         f"{VERIFY_SPEC_PATH} generated and locked "
         f"(sha256={self.verify_spec_sha256[:12]}, "
@@ -1585,6 +1594,8 @@ PYEOF"""
           await self.run_loop(work_msgs, self.tools, fix_margin, final=True)
           or summary
       )
+      if self.session.time_left() is None or self.session.time_left() >= 120:
+        await self.build_and_freeze_spec_suite(task, summary, upgrade_only=True)
 
     # Final deterministic gate: run once even when the verify loop was skipped
     # for time, and once more after the last fix round.
@@ -2639,44 +2650,48 @@ PYEOF"""
       cut -= 1
     if cut < 10:  # too few turns to be worth a notes call
       return bool(cuts)
+    text = ""
     try:
       notes = await self.stream(
           self.messages[:cut] + [{"role": "user", "content": SUMMARY_PROMPT}],
           "none",
           self.finish_margin,
       )
+      await self.report(notes)
+      if notes.finish is not None:
+        text = visible(notes.text)
+        if text and notes.finish == "length":
+          text += "\n[the notes were cut off at the output limit]"
+      else:
+        await self.session.log(
+            "context: the notes were cut short; falling back to window drop"
+        )
     except (openai.APIError, StreamCut, asyncio.TimeoutError) as exc:
       await self.session.log(
-          f"context: notes failed ({str(exc)[:200] or 'out of time'})"
+          f"context: notes failed ({str(exc)[:200] or 'out of time'});"
+          " falling back to window drop"
       )
-      return bool(cuts)
-    await self.report(notes)
-    if notes.finish is None:
-      await self.session.log(
-          "context: the notes were cut short, so the turns are kept"
-      )
-      return bool(cuts)
-    text = visible(notes.text)
     if not text:
       await self.session.log(
-          "context: the notes came back empty, so the turns are kept"
+          f"context: notes empty; dropping {cut - 2} oldest messages"
       )
-      return bool(cuts)
-    if notes.finish == "length":
-      text += "\n[the notes were cut off at the output limit]"
+      summary_msg = (
+          "[Earlier turns were removed to save context. Re-read files or"
+          " re-run checks if you need prior details.]"
+      )
+    else:
+      summary_msg = (
+          "Your notes on the work so far (earlier "
+          "turns were removed to save context):\n"
+          + text
+      )
     self.messages = (
         self.messages[:2]
-        + [{
-            "role": "user",
-            "content": (
-                "Your notes on the work so far (earlier "
-                "turns were removed to save context):\n"
-                + text
-            ),
-        }]
+        + [{"role": "user", "content": summary_msg}]
         + self.messages[cut:]
     )
-    await self.session.log(f"context: replaced {cut - 2} messages with notes")
+    if text:
+      await self.session.log(f"context: replaced {cut - 2} messages with notes")
     self.prompt_tokens = self.estimate_prompt_tokens()
     return True
 
