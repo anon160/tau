@@ -77,6 +77,7 @@ CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 2
 RETRY_WAITS = (5, 15, 30, 60, 120)
+CHUNK_IDLE_SEC = float(os.environ.get("CHUNK_IDLE_SEC", "180"))
 # How endpoints word an error saying the conversation no longer fits (xAI's:
 # "maximum prompt length is N but the request contains M tokens"). OpenAI's
 # error for too many tools ("'tools': array too long") does not match.
@@ -2184,17 +2185,36 @@ PYEOF"""
       if self.responses:
         await self.respond(reply, messages, tool_choice)
         return
-      stream = await client.chat.completions.create(
-          model=MODEL,
-          messages=marked(messages),
-          tools=self.active_tools or self.tools,
-          tool_choice=tool_choice,
-          stream=True,
-          stream_options={"include_usage": True},
-          **self.effort,
-          **{self.token_limit: self.max_output},
-      )
-      async for chunk in stream:
+      try:
+        stream = await asyncio.wait_for(
+            client.chat.completions.create(
+                model=MODEL,
+                messages=marked(messages),
+                tools=self.active_tools or self.tools,
+                tool_choice=tool_choice,
+                stream=True,
+                stream_options={"include_usage": True},
+                **self.effort,
+                **{self.token_limit: self.max_output},
+            ),
+            timeout=CHUNK_IDLE_SEC,
+        )
+      except asyncio.TimeoutError:
+        raise StreamCut(
+            f"model stream did not start within {CHUNK_IDLE_SEC:.0f}s"
+        ) from None
+      stream_iter = stream.__aiter__()
+      while True:
+        try:
+          chunk = await asyncio.wait_for(
+              stream_iter.__anext__(), timeout=CHUNK_IDLE_SEC
+          )
+        except StopAsyncIteration:
+          break
+        except asyncio.TimeoutError:
+          raise StreamCut(
+              f"model stream stalled (no chunk for {CHUNK_IDLE_SEC:.0f}s)"
+          ) from None
         reply.usage = chunk.usage or reply.usage
         if not chunk.choices:
           continue
