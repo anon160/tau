@@ -157,8 +157,11 @@ for PNG/JPG engineering drawings instead of decoding pixels in Python (to zoom i
 `python3 /tmp/ple_extract.py --crop <img.png> x1 y1 x2 y2 /tmp/crop.png` or `--tiles <img.png> /tmp/tiles --grid 2 2`, \
 then call `view_image` on the crops).
 - Before or alongside building deliverables, write `/tmp/spec_constraints.json` as a JSON object: \
-`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>"}}]}}` \
-encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. After this \
+`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>", "source_ref": "<optional URI>"}}]}}` \
+encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. Where a \
+value can be read directly from a deliverable, set `source_ref` (`xlsx://file#Sheet!A1`, `csv://file?row=...&col=...`, \
+`json://file#a.b`, `pdf://file?regex=...`, `docx://file?regex=...`, `ifc://file?type=IfcSlab&prop=...`) so \
+`/tmp/verify_spec.py` extracts it deterministically instead of relying on self-reported metrics. After this \
 stage, the harness CI gate normalizes units, generates `/tmp/verify_spec.py`, and freezes its SHA-256 hash.
 - Work in small, verified steps. Compute numbers with Python rather than by hand, and double-check units.
 - Write computed deliverable metrics to `/tmp/deliverable_metrics.json` \
