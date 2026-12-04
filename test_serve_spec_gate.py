@@ -1,0 +1,286 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Integration tests for the serve.py spec gate using a fake session."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+
+import serve
+
+
+class FakeSession:
+  """Runs harness commands on the local filesystem for integration tests."""
+
+  def __init__(self, workdir: str):
+    self.workdir = workdir
+    self.instruction = ""
+    self.final_message = ""
+    self.logs: list[str] = []
+
+  def time_left(self) -> float | None:
+    return None
+
+  async def log(self, message: str) -> None:
+    self.logs.append(str(message))
+
+  async def exec(self, command: str, timeout: float = 120) -> dict:
+    proc = subprocess.run(
+        ["bash", "-lc", command],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    return {
+        "exit_code": proc.returncode,
+        "output": proc.stdout + proc.stderr,
+    }
+
+
+PLANNER_JSON = json.dumps({
+    "deliverables": [],
+    "constraints": [{
+        "source_doc": "spec.pdf",
+        "clause": "4.1",
+        "quantity": "compressive strength",
+        "unit": "psi",
+        "operator": ">=",
+        "threshold": 4000,
+        "applies_to": "compressive_strength",
+    }],
+})
+
+
+class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.workdir = self.tmp.name
+    self.spec_path = os.path.join(self.workdir, "spec_constraints.json")
+    self.script_path = os.path.join(self.workdir, "verify_spec.py")
+    self.metrics_path = os.path.join(self.workdir, "deliverable_metrics.json")
+    self.template_path = os.path.join(
+        self.workdir, "deliverable_metrics.template.json"
+    )
+    self._old = {
+        "SPEC_CONSTRAINTS_PATH": serve.SPEC_CONSTRAINTS_PATH,
+        "VERIFY_SPEC_PATH": serve.VERIFY_SPEC_PATH,
+        "VERIFY_METRICS_PATH": os.environ.get("VERIFY_METRICS_PATH"),
+        "VERIFY_METRICS_TEMPLATE": os.environ.get("VERIFY_METRICS_TEMPLATE"),
+    }
+    serve.SPEC_CONSTRAINTS_PATH = self.spec_path
+    serve.VERIFY_SPEC_PATH = self.script_path
+    os.environ["VERIFY_METRICS_PATH"] = self.metrics_path
+    os.environ["VERIFY_METRICS_TEMPLATE"] = self.template_path
+    self.session = FakeSession(self.workdir)
+    self.agent = serve.Agent(self.session)
+
+  def tearDown(self):
+    serve.SPEC_CONSTRAINTS_PATH = self._old["SPEC_CONSTRAINTS_PATH"]
+    serve.VERIFY_SPEC_PATH = self._old["VERIFY_SPEC_PATH"]
+    for key in ("VERIFY_METRICS_PATH", "VERIFY_METRICS_TEMPLATE"):
+      old = self._old[key]
+      if old is None:
+        os.environ.pop(key, None)
+      else:
+        os.environ[key] = old
+
+  def write_metrics(self, value: float, unit: str = "psi"):
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({"compressive_strength": {"value": value, "unit": unit}}, fh)
+
+  async def test_no_constraints_is_a_skip_not_a_failure(self):
+    note = await self.agent.build_and_freeze_spec_suite(
+        "Write a short memo. No numeric limits.", ""
+    )
+    self.assertIn("skipped", note.lower())
+    self.assertEqual(self.agent.verify_spec_sha256, "")
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertEqual(report, "")
+    self.assertEqual(failures, [])
+
+  async def test_build_installs_frozen_script_and_prompt(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    note = await self.agent.build_and_freeze_spec_suite("task", "plan")
+    self.assertIn("generated and locked", note)
+    self.assertTrue(os.path.isfile(self.script_path))
+    self.assertEqual(len(self.agent.verify_spec_sha256), 64)
+    self.assertIn("compressive_strength", self.agent.spec_prompt)
+    with open(self.script_path, "rb") as fh:
+      self.assertEqual(fh.read(), self.agent.verify_spec_bytes)
+
+  async def test_gate_passes_with_passing_metrics(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    self.write_metrics(4500)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE PASSED", report)
+    self.assertEqual(failures, [])
+
+  async def test_gate_fails_on_metric_violation(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    self.write_metrics(3000)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE FAILED", report)
+    self.assertEqual(len(failures), 1)
+    self.assertIn("compressive_strength", failures[0])
+
+  async def test_missing_metrics_is_a_hard_failure_with_template(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE FAILED", report)
+    self.assertEqual(len(failures), 1)
+    self.assertTrue(os.path.isfile(self.template_path))
+    with open(self.template_path, "r", encoding="utf-8") as fh:
+      template = json.load(fh)
+    self.assertEqual(set(template), {"compressive_strength"})
+
+  async def test_tampered_script_is_repaired_then_passes(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    os.chmod(self.script_path, 0o644)
+    with open(self.script_path, "a", encoding="utf-8") as fh:
+      fh.write("\n# tampered\n")
+    self.write_metrics(4500)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE PASSED", report)
+    self.assertEqual(failures, [])
+    with open(self.script_path, "rb") as fh:
+      self.assertEqual(fh.read(), self.agent.verify_spec_bytes)
+
+  async def test_deleted_script_is_repaired_then_passes(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    os.remove(self.script_path)
+    self.write_metrics(4500)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE PASSED", report)
+    self.assertEqual(failures, [])
+    self.assertTrue(os.path.isfile(self.script_path))
+
+  async def test_invalid_planner_json_falls_back_to_deterministic(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write("{not valid json")
+    note = await self.agent.build_and_freeze_spec_suite(
+        "Voltage drop shall not exceed 3 %.", ""
+    )
+    self.assertIn("generated and locked", note)
+    self.assertIn("voltage_drop", self.agent.spec_prompt)
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({"voltage_drop": {"value": 2, "unit": "%"}}, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE PASSED", report)
+    self.assertEqual(failures, [])
+
+  def write_planner(self, **overrides):
+    item = {
+        "source_doc": "spec.pdf",
+        "clause": "4.1",
+        "quantity": "voltage drop",
+        "unit": "%",
+        "operator": "<=",
+        "threshold": 3,
+        "applies_to": "voltage_drop",
+    }
+    item.update(overrides)
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      json.dump({"deliverables": [], "constraints": [item]}, fh)
+
+  async def test_worker_cannot_drop_a_task_constraint(self):
+    task = "Voltage drop shall not exceed 3 %."
+    await self.agent.build_and_freeze_spec_suite(task, "")
+    # The worker now writes planner JSON that mentions only something else.
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite(task, "plan")
+    self.assertIn("voltage_drop", self.agent.spec_prompt)
+    self.assertIn("compressive_strength", self.agent.spec_prompt)
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "compressive_strength": {"value": 4500, "unit": "psi"},
+          "voltage_drop": {"value": 5, "unit": "%"},
+      }, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE FAILED", report)
+    self.assertEqual(len(failures), 1)
+    self.assertIn("voltage_drop", failures[0])
+
+  async def test_worker_cannot_loosen_a_task_constraint(self):
+    task = "Voltage drop shall not exceed 3 %."
+    await self.agent.build_and_freeze_spec_suite(task, "")
+    self.write_planner(threshold=10)
+    await self.agent.build_and_freeze_spec_suite(task, "plan")
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({"voltage_drop": {"value": 5, "unit": "%"}}, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE FAILED", report)
+    self.assertEqual(len(failures), 1)
+
+  async def test_worker_may_tighten_a_task_constraint(self):
+    task = "Voltage drop shall not exceed 3 %."
+    await self.agent.build_and_freeze_spec_suite(task, "")
+    self.write_planner(threshold=2)
+    await self.agent.build_and_freeze_spec_suite(task, "plan")
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({"voltage_drop": {"value": 2.5, "unit": "%"}}, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE FAILED", report)
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({"voltage_drop": {"value": 1.5, "unit": "%"}}, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE PASSED", report)
+
+  async def test_precheck_still_runs_spec_gate_without_paths(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      fh.write(PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    self.write_metrics(3000)
+    report, failures = await self.agent.precheck_deliverables("", "")
+    self.assertIn("No candidate deliverable paths", report)
+    self.assertIn("SPEC GATE FAILED", report)
+    self.assertEqual(len(failures), 1)
+
+
+class UnresolvedFailureNoteTest(unittest.TestCase):
+  def test_no_failures_leaves_summary_untouched(self):
+    self.assertEqual(serve.append_unresolved_failures("done", []), "done")
+
+  def test_failures_are_listed_and_capped(self):
+    out = serve.append_unresolved_failures(
+        "done\n", [f"check {i}" for i in range(12)]
+    )
+    self.assertTrue(out.startswith("done\n\n## Unresolved"))
+    self.assertIn("- check 9", out)
+    self.assertNotIn("- check 10", out)
+    self.assertIn("and 2 more", out)
+
+  def test_empty_summary_still_reports(self):
+    self.assertIn("check a", serve.append_unresolved_failures("", ["check a"]))
+
+
+if __name__ == "__main__":
+  unittest.main()

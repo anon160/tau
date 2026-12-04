@@ -30,8 +30,10 @@ import ast
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import os
 import re
 from typing import Any
+import unicodedata
 
 try:  # Pint is installed by requirements.txt; degrade rather than crash.
   import pint
@@ -80,7 +82,6 @@ UNIT_ALIASES: dict[str, str] = {
     "sq ft": "foot**2",
     "sf": "foot**2",
     "sq in": "inch**2",
-    "si": "inch**2",
     "m2": "m**2",
     "m3": "m**3",
     "l": "liter",
@@ -213,9 +214,16 @@ OP_MAP = {
 # A unit that can follow a numeric threshold. Longer alternatives come first
 # where one spelling is a prefix of another (m3/s before m, kPa before Pa).
 _UNIT_PATTERN = (
-    r"%(?=\s|$|[,.;:)])|(?:m3/s|m/s|km/h|mph|kph|psf|psi|ksi|klf|plf|kPa|MPa|"
-    r"GPa|Pa|kips?|kN|N|lbf|lb|mm|cm|km|min|m|in\.?|ft\.?|yd|cy|gpm|cfm|fps|"
-    r"kVA|kW|MW|kV|mA|A|Hz|W|degC|degF|K|hour|hr|s)\b"
+    r"%(?=\s|$|[,.;:)])|(?:"
+    # Unambiguous spellings: "PSI", "KPA", "GPM" are all fine.
+    r"(?i:m3/s|m/s|km/h|mph|kph|psf|psi|ksi|klf|plf|kPa|GPa|Pa|kips?|kN|lbf|lb|"
+    r"mm|cm|km|min|yd|cy|gpm|cfm|fps|kVA|kW|kV|Hz|degC|degF|in\.?|ft\.?|"
+    r"hour|hr)"
+    r"|"
+    # Case carries meaning here (MPa vs mPa, MW vs mW), and a lone lowercase
+    # "a"/"s"/"k" is almost always prose, so these match exactly as written.
+    r"(?-i:MPa|MW|mA|A|N|W|K|m|s)"
+    r")\b"
 )
 _CLAUSE_PATTERN = (
     r"(?:(?P<clause>(?:Clause|Section|Art\.?|Article|Req\.?|Item|§)\s*"
@@ -259,6 +267,15 @@ CONSTRAINT_OP_VAL_QTY_RE = re.compile(
     re.IGNORECASE,
 )
 
+# A second bound on the same quantity: "... at least 8 in. and no more than 12 in."
+_FOLLOW_ON_RE = re.compile(
+    r"^\.?\s*[,;]?\s*(?:and|but)\s+"
+    + _OP_PATTERN
+    + r"\s+(?P<val>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
+    + rf"(?P<unit>{_UNIT_PATTERN})",
+    re.IGNORECASE,
+)
+
 _AUX = re.compile(
     r"\b(?:shall|will|must|should|is|are|was|were|be|being|been|has|have|"
     r"had|can|may)\b",
@@ -285,7 +302,7 @@ COMMON_UNITS = [
     "N", "kN", "lbf", "kip", "klf", "plf",
     "kg", "g", "lb",
     "m**3/s", "gpm", "cfm", "m/s", "fps", "km/h", "kph", "mph",
-    "V", "kV", "A", "mA", "W", "kW", "MW", "kVA", "Hz",
+    "V", "kV", "A", "mA", "W", "mW", "kW", "MW", "kVA", "Hz",
     "K", "degC", "degF", "second", "minute", "hour",
     "dimensionless", "%", "percent",
 ]
@@ -306,6 +323,30 @@ class Constraint:
   normalized_value: float | None = None
   normalized_unit: str = ""
   source: str = "planner"
+  # Verbatim text of the spec that states this requirement (optional).
+  source_quote: str = ""
+
+
+# Spellings whose meaning depends on case. These are looked up before the
+# lowercase table, which would otherwise read "mW" (milliwatt) as megawatt.
+UNIT_ALIASES_EXACT: dict[str, str] = {
+    "mW": "milliwatt",
+    "MW": "megawatt",
+    "mPa": "millipascal",
+    "MPa": "MPa",
+    "mA": "milliampere",
+    "MA": "megaampere",
+    "mV": "millivolt",
+    "MV": "megavolt",
+    "Mm": "megameter",
+}
+
+
+_AMBIGUOUS_LOWER = {
+    lowered
+    for lowered in {k.lower() for k in UNIT_ALIASES_EXACT}
+    if len({UNIT_ALIASES_EXACT[k] for k in UNIT_ALIASES_EXACT if k.lower() == lowered}) > 1
+}
 
 
 def canonical_unit(unit: str) -> str:
@@ -313,6 +354,8 @@ def canonical_unit(unit: str) -> str:
   raw = (unit or "").strip()
   if not raw:
     return "dimensionless"
+  if raw in UNIT_ALIASES_EXACT:
+    return UNIT_ALIASES_EXACT[raw]
   return UNIT_ALIASES.get(raw.lower(), raw)
 
 
@@ -366,6 +409,7 @@ def normalize_constraint(item: dict[str, Any]) -> Constraint:
   applies_to = str(item.get("applies_to") or "").strip()
   source = str(item.get("source") or "planner").strip() or "planner"
   source_ref = str(item.get("source_ref") or "").strip()
+  source_quote = str(item.get("source_quote") or "").strip()
   if not clause or not quantity or not applies_to:
     raise ValueError("Constraint missing required clause, quantity, or applies_to")
 
@@ -394,6 +438,7 @@ def normalize_constraint(item: dict[str, Any]) -> Constraint:
       normalized_value=normalized_value,
       normalized_unit=normalized_unit,
       source=source,
+      source_quote=source_quote,
       source_ref=source_ref,
   )
 
@@ -468,21 +513,34 @@ def _line_constraints(
     clause = (match.groupdict().get("clause") or "").strip()
     clause = clause or f"{source_doc}:L{line_no}"
     slug = re.sub(r"[^a-z0-9]+", "_", qty.lower()).strip("_") or "metric"
-    try:
-      found.append(
-          normalize_constraint({
-              "source_doc": source_doc,
-              "clause": clause,
-              "quantity": qty,
-              "unit": unit,
-              "operator": op,
-              "threshold": val,
-              "applies_to": slug,
-              "source": "deterministic",
-          })
-      )
-    except Exception:
-      continue
+    bounds = [(op, val, unit)]
+    follow = _FOLLOW_ON_RE.match(line[end:])
+    if follow:
+      try:
+        bounds.append((
+            canonical_op(follow.group("op")),
+            float(follow.group("val")),
+            (follow.group("unit") or "").strip(),
+        ))
+        accepted.append((end, end + follow.end()))
+      except (ValueError, TypeError):
+        pass
+    for b_op, b_val, b_unit in bounds:
+      try:
+        found.append(
+            normalize_constraint({
+                "source_doc": source_doc,
+                "clause": clause,
+                "quantity": qty,
+                "unit": b_unit,
+                "operator": b_op,
+                "threshold": b_val,
+                "applies_to": slug,
+                "source": "deterministic",
+            })
+        )
+      except Exception:
+        continue
   return found
 
 
@@ -591,6 +649,82 @@ def load_and_merge_constraints(
   return merged, skipped
 
 
+def _op_family(op: str) -> str:
+  if op in ("<=", "<"):
+    return "upper"
+  if op in (">=", ">"):
+    return "lower"
+  return op
+
+
+def _comparable_values(
+    a: Constraint, b: Constraint
+) -> tuple[float, float] | None:
+  """Returns both thresholds in one unit, or None if they can't be compared."""
+  if (
+      a.normalized_value is not None
+      and b.normalized_value is not None
+      and a.normalized_unit
+      and a.normalized_unit == b.normalized_unit
+  ):
+    return a.normalized_value, b.normalized_value
+  if a.unit.strip().lower() == b.unit.strip().lower():
+    return a.threshold, b.threshold
+  return None
+
+
+def merge_with_baseline(
+    constraints: list[Constraint], baseline: list[Constraint]
+) -> tuple[list[Constraint], list[str]]:
+  """Keeps baseline (task-text) constraints as a floor under later constraints.
+
+  A later constraint set (for example planner JSON the worker wrote) may add
+  requirements or tighten a baseline one, but it can not drop or loosen a
+  requirement that came straight from the task statement. A baseline
+  constraint is restored when no equal-or-stricter constraint covers it.
+
+  Returns:
+    `(merged, notes)` where notes describe each restoration, for logging.
+  """
+  merged = list(constraints)
+  notes: list[str] = []
+  for base in baseline:
+    family = _op_family(base.operator)
+    peers = [
+        c for c in merged
+        if c.applies_to == base.applies_to and _op_family(c.operator) == family
+    ]
+    covered = False
+    looser: list[Constraint] = []
+    for peer in peers:
+      values = _comparable_values(peer, base)
+      if values is None:
+        continue
+      peer_v, base_v = values
+      tol = 1e-9 * abs(base_v) + 1e-12
+      if family == "upper":
+        ok = peer_v <= base_v + tol
+      elif family == "lower":
+        ok = peer_v >= base_v - tol
+      else:
+        ok = peer.operator == base.operator and abs(peer_v - base_v) <= tol
+      if ok:
+        covered = True
+        break
+      looser.append(peer)
+    if covered:
+      continue
+    for peer in looser:
+      merged.remove(peer)
+    what = f"{base.applies_to} {base.operator} {base.threshold:g} {base.unit}"
+    notes.append(
+        ("kept task limit over looser constraint: " if looser
+         else "restored dropped task constraint: ") + what
+    )
+    merged.append(base)
+  return merged, notes
+
+
 def _unit_family_table(
     constraints: list[Constraint],
 ) -> dict[str, dict[str, list[float]]]:
@@ -606,8 +740,14 @@ def _unit_family_table(
       if affine is None:
         continue
       scale, offset = affine
-      table[candidate.strip().lower()] = [scale, offset]
+      exact = candidate.strip()
+      table[exact] = [scale, offset]
       table[canonical_unit(candidate).strip().lower()] = [scale, offset]
+      # "mW"/"MW" and "mPa"/"MPa" collide once lowercased; leaving the
+      # lowercase key out makes an ambiguous report fail instead of being
+      # silently read as the wrong prefix.
+      if exact.lower() not in _AMBIGUOUS_LOWER:
+        table[exact.lower()] = [scale, offset]
     table[target.strip().lower()] = [1.0, 0.0]
   return families
 
@@ -622,10 +762,27 @@ import operator
 import os
 import sys
 
-if "/tmp" not in sys.path:
-  sys.path.insert(0, "/tmp")
+# The extractor module is embedded below so that it is covered by this
+# script's SHA-256 freeze (nothing in /tmp can alter what it extracts).
+_DEXT_SOURCE = __DEXT_SOURCE__
+
+
+def _load_dext():
+  import types
+
+  if _DEXT_SOURCE:
+    module = types.ModuleType("deliverable_extractors")
+    exec(compile(_DEXT_SOURCE, "<deliverable_extractors>", "exec"), module.__dict__)
+    return module
+  if "/tmp" not in sys.path:
+    sys.path.insert(0, "/tmp")
+  import deliverable_extractors
+
+  return deliverable_extractors
+
+
 try:
-  import deliverable_extractors as _dext
+  _dext = _load_dext()
 except Exception:
   _dext = None
 
@@ -649,12 +806,36 @@ OPS = {
     "!=": operator.ne,
 }
 
+# Unit conversion leaves ~1e-15 relative noise, so a value sitting exactly on
+# the limit (86 degF vs 30 degC) must not flip to a failure.
+_CLAUSE_COUNT = {}
+for _c in CONSTRAINTS:
+  _CLAUSE_COUNT[_c["clause"]] = _CLAUSE_COUNT.get(_c["clause"], 0) + 1
+
+
+def compare(op, actual, target):
+  tol = 1e-9 * abs(target) + 1e-12
+  if op == "<=":
+    return actual <= target + tol
+  if op == ">=":
+    return actual >= target - tol
+  if op == "<":
+    return actual < target - tol
+  if op == ">":
+    return actual > target + tol
+  if op == "==":
+    return abs(actual - target) <= tol
+  if op == "!=":
+    return abs(actual - target) > tol
+  raise ValueError(f"Unsupported operator {op!r}")
+
 
 def to_normalized(value, unit, target_unit):
   if not target_unit or (unit or "").strip().lower() == target_unit.strip().lower():
     return float(value)
   table = UNIT_FACTORS.get(target_unit, {})
-  key = (unit or "dimensionless").strip().lower()
+  exact = (unit or "dimensionless").strip()
+  key = exact if exact in table else exact.lower()
   if key not in table:
     raise ValueError(f"Cannot convert unit {unit!r} to {target_unit!r}")
   scale, offset = table[key]
@@ -704,7 +885,12 @@ def check_constraints():
   for c in CONSTRAINTS:
     clause = c["clause"]
     key = c["applies_to"]
-    check_name = CLAUSE_CHECKS.get(f"{clause}|{key}", "check")
+    check_name = CLAUSE_CHECKS.get(
+        f"{clause}|{key}|{c['operator']}|{c['threshold']:g}", "check"
+    )
+    cov = clause
+    if _CLAUSE_COUNT.get(clause, 0) > 1:
+      cov = f"{clause} [{c['operator']} {c['threshold']:g}]"
     source_ref = (c.get("source_ref") or "").strip()
     raw_val = None
     raw_unit = c["unit"]
@@ -712,7 +898,7 @@ def check_constraints():
     if source_ref:
       if _dext is None:
         errors.append(f"[{clause} -> {check_name}] deliverable_extractors unavailable for {source_ref}")
-        coverage[clause] = "ERROR"
+        coverage[cov] = "ERROR"
         continue
       try:
         raw_val, ext_unit = _dext.extract_from_source_ref(source_ref)
@@ -720,7 +906,7 @@ def check_constraints():
           raw_unit = ext_unit
       except Exception as exc:
         errors.append(f"[{clause} -> {check_name}] Failed extracting {source_ref}: {exc}")
-        coverage[clause] = "MISSING_METRIC"
+        coverage[cov] = "MISSING_METRIC"
         continue
     else:
       if metrics is None:
@@ -732,7 +918,7 @@ def check_constraints():
               f"[{clause} -> {check_name}] Missing {METRICS_PATH} (and no source_ref). "
               f"Required keys are in {template}."
           )
-        coverage[clause] = "MISSING_METRIC"
+        coverage[cov] = "MISSING_METRIC"
         continue
       entry = metrics.get(key)
       if not isinstance(entry, dict) or "value" not in entry:
@@ -741,14 +927,14 @@ def check_constraints():
             f"{METRICS_PATH} (expected {c['operator']} {c['threshold']} "
             f"{c['unit']})"
         )
-        coverage[clause] = "MISSING_METRIC"
+        coverage[cov] = "MISSING_METRIC"
         continue
       if entry.get("value") is None:
         errors.append(
             f"[{clause} -> {check_name}] Metric {key!r} is null; fill in the "
             f"computed value in {METRICS_PATH}"
         )
-        coverage[clause] = "MISSING_METRIC"
+        coverage[cov] = "MISSING_METRIC"
         continue
       raw_val = entry["value"]
       raw_unit = str(entry.get("unit") or c["unit"])
@@ -760,20 +946,29 @@ def check_constraints():
           c["normalized_unit"],
       )
       target_norm = float(c["normalized_value"])
-      if not OPS[c["operator"]](actual_norm, target_norm):
+      if not compare(c["operator"], actual_norm, target_norm):
         errors.append(
             f"[{clause} -> {check_name}] {c['quantity']} ({key}): "
             f"{actual_norm:.6g} {c['normalized_unit']} fails "
             f"{c['operator']} {target_norm:.6g} {c['normalized_unit']} "
             f"(spec: {c['threshold']} {c['unit']})"
         )
-        coverage[clause] = "FAIL"
+        coverage[cov] = "FAIL"
       else:
-        coverage[clause] = "PASS"
+        coverage[cov] = "PASS"
     except Exception as exc:
       errors.append(f"[{clause} -> {check_name}] Evaluation error: {exc}")
-      coverage[clause] = "ERROR"
+      coverage[cov] = "ERROR"
   return errors, coverage
+
+
+def check_warnings():
+  if _dext is None or not DELIVERABLES or not hasattr(_dext, "sanity_warnings"):
+    return []
+  try:
+    return list(_dext.sanity_warnings(DELIVERABLES))
+  except Exception:
+    return []
 
 
 def main():
@@ -783,6 +978,7 @@ def main():
   print(json.dumps({
       "passed": not errors,
       "errors": errors,
+      "warnings": check_warnings(),
       "coverage": coverage,
   }))
   return 0 if not errors else 1
@@ -793,14 +989,38 @@ if __name__ == "__main__":
 '''
 
 
+def _read_extractors_source() -> str:
+  path = os.path.join(
+      os.path.dirname(os.path.abspath(__file__)), "deliverable_extractors.py"
+  )
+  try:
+    with open(path, "r", encoding="utf-8") as fh:
+      return fh.read()
+  except OSError:
+    return ""
+
+
 def generate_verify_script(
-    constraints: list[Constraint], deliverables: list[str]
+    constraints: list[Constraint],
+    deliverables: list[str],
+    extractors_source: str | None = None,
 ) -> str:
-  """Generates an executable, traceable `/tmp/verify_spec.py`."""
+  """Generates an executable, traceable `/tmp/verify_spec.py`.
+
+  Args:
+    constraints: Constraints to verify.
+    deliverables: Deliverable paths to sanity-check.
+    extractors_source: Source of `deliverable_extractors.py` to embed, so the
+      script's SHA-256 freeze covers it. Defaults to the file beside this
+      module; if that is unavailable the script falls back to importing it
+      from `/tmp`.
+  """
+  if extractors_source is None:
+    extractors_source = _read_extractors_source()
   serialized = [asdict(c) for c in constraints]
   unit_tables = _unit_family_table(constraints)
   clause_map = {
-      f"{c.clause}|{c.applies_to}": (
+      f"{c.clause}|{c.applies_to}|{c.operator}|{c.threshold:g}": (
           f"check_{idx:03d}_"
           f"{re.sub(r'[^a-z0-9]+', '_', c.applies_to.lower()).strip('_') or 'req'}"
       )
@@ -813,6 +1033,8 @@ def generate_verify_script(
       .replace("__CONSTRAINTS__", json.dumps(serialized, indent=2))
       .replace("__UNIT_FACTORS__", json.dumps(unit_tables, indent=2))
       .replace("__CLAUSE_CHECKS__", json.dumps(clause_map, indent=2))
+      # Last, so placeholder-like text inside the embedded source is untouched.
+      .replace("__DEXT_SOURCE__", json.dumps(extractors_source))
   )
 
 
@@ -879,6 +1101,89 @@ def audit_generated_script(
           f"constraint {constraint.quantity!r} has no clause or applies_to"
       )
   return not issues, issues
+
+
+_QUOTE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_QUOTE_FRACTION_RE = re.compile(r"(\d+)\s+(\d+)/(\d+)|(\d+)/(\d+)")
+
+
+def _fold_text(text: str) -> str:
+  """Lowercases and unifies whitespace, dashes and quotes for matching."""
+  folded = unicodedata.normalize("NFKC", text or "")
+  folded = re.sub(r"[\u2010-\u2015\u2212]", "-", folded)
+  folded = re.sub(r"[\u2018\u2019]", "'", folded)
+  folded = re.sub(r"[\u201c\u201d]", '"', folded)
+  return re.sub(r"\s+", " ", folded).strip().lower()
+
+
+def _numbers_in(text: str) -> list[float]:
+  plain = (text or "").replace(",", "")
+  found = [float(m) for m in _QUOTE_NUMBER_RE.findall(plain)]
+  for m in _QUOTE_FRACTION_RE.finditer(plain):
+    if m.group(1):
+      den = int(m.group(3))
+      if den:
+        found.append(int(m.group(1)) + int(m.group(2)) / den)
+    elif int(m.group(5)):
+      found.append(int(m.group(4)) / int(m.group(5)))
+  return found
+
+
+def verify_quotes(
+    constraints: list[Constraint],
+    corpus: dict[str, str],
+    require_quote: bool = False,
+) -> tuple[list[Constraint], list[str]]:
+  """Keeps only constraints whose cited source text really says so.
+
+  An extractor (typically a model) proposes constraints with a verbatim
+  `source_quote`. A hallucinated limit fails here because its quote is not in
+  the document, or the quote does not contain the threshold it claims.
+
+  Args:
+    constraints: Candidate constraints.
+    corpus: Document name -> extracted text. A constraint is checked against
+      the document named by `source_doc` when one matches, otherwise against
+      every document.
+    require_quote: Reject constraints that carry no quote at all.
+
+  Returns:
+    `(kept, rejected)` where each rejected entry says why.
+  """
+  folded = {name: _fold_text(text) for name, text in (corpus or {}).items()}
+  kept: list[Constraint] = []
+  rejected: list[str] = []
+  for c in constraints:
+    label = f"{c.applies_to} ({c.clause})"
+    quote = _fold_text(c.source_quote)
+    if not quote:
+      if require_quote:
+        rejected.append(f"{label}: no source_quote")
+      else:
+        kept.append(c)
+      continue
+    doc_key = next(
+        (
+            name for name in folded
+            if c.source_doc and (
+                c.source_doc.lower() in name.lower()
+                or name.lower() in c.source_doc.lower()
+            )
+        ),
+        None,
+    )
+    haystacks = [folded[doc_key]] if doc_key else list(folded.values())
+    if not any(quote in text for text in haystacks):
+      rejected.append(f"{label}: quote not found in source text")
+      continue
+    tol = 1e-9 * abs(c.threshold) + 1e-12
+    if not any(abs(n - c.threshold) <= tol for n in _numbers_in(c.source_quote)):
+      rejected.append(
+          f"{label}: quote does not contain threshold {c.threshold:g}"
+      )
+      continue
+    kept.append(c)
+  return kept, rejected
 
 
 def sha256_bytes(data: bytes) -> str:

@@ -34,11 +34,13 @@ import json
 import os
 import posixpath
 import re
+import shlex
 import sys
 import types
 from typing import Any
 
 import openai
+import optimization
 import spec_constraints
 import taskbridge
 
@@ -46,6 +48,19 @@ SPEC_CONSTRAINTS_PATH = os.environ.get(
     "SPEC_CONSTRAINTS_PATH", "/tmp/spec_constraints.json"
 )
 VERIFY_SPEC_PATH = os.environ.get("VERIFY_SPEC_PATH", "/tmp/verify_spec.py")
+# Task-text constraints found before the worker runs stay in force even if the
+# worker later writes planner JSON without (or looser than) them.
+SPEC_LOCK_BASELINE = os.environ.get("SPEC_LOCK_BASELINE", "1") != "0"
+
+# Post-compliance optimization round (see optimization.py). It runs only when
+# the task states an objective, the gate already passes and time remains.
+OPTIMIZE_ROUND = os.environ.get("OPTIMIZE_ROUND", "1") != "0"
+OPT_MIN_SECONDS = float(os.environ.get("OPT_MIN_SECONDS", "600"))
+OBJECTIVE_REPORT_PATH = os.environ.get(
+    "OBJECTIVE_REPORT_PATH", "/tmp/objective.json"
+)
+OPT_SNAPSHOT_DIR = os.environ.get("OPT_SNAPSHOT_DIR", "/tmp/opt_snapshot")
+VERIFY_METRICS_DEFAULT = "/tmp/deliverable_metrics.json"
 
 MODEL = os.environ.get("MODEL_NAME", "")
 # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
@@ -856,6 +871,25 @@ DELIVERABLE_PATH_RE = re.compile(
 )
 
 
+def append_unresolved_failures(summary: str, failures: list[str]) -> str:
+  """Appends checks that still fail to the final message.
+
+  The harness stops fixing when time runs out; returning a clean-looking
+  summary at that point would claim compliance the gate did not confirm.
+  """
+  if not failures:
+    return summary
+  shown = failures[:10]
+  lines = [f"- {f}" for f in shown]
+  if len(failures) > len(shown):
+    lines.append(f"- ... and {len(failures) - len(shown)} more")
+  return (
+      f"{(summary or '').rstrip()}\n\n## Unresolved deterministic checks\n"
+      "These automated checks were still failing when time ran out:\n"
+      + "\n".join(lines)
+  )
+
+
 def extract_deliverable_paths(
     plan: str, summary: str, workdir: str
 ) -> list[str]:
@@ -925,6 +959,12 @@ class Agent:
     self.verify_spec_sha256: str = ""
     self.verify_spec_bytes: bytes = b""
     self.frozen_constraint_count: int = 0
+    # Constraints from the task text at the first build. Later (worker-written)
+    # planner JSON can tighten these but not drop or loosen them.
+    self.baseline_constraints: list = []
+    self.baseline_captured: bool = False
+    # Deliverable paths named in spec_constraints.json, for snapshotting.
+    self.spec_deliverables: list[str] = []
     self.spec_gate_error: str = ""
     self.spec_prompt: str = ""
     self.pending_images: list[tuple[str, str, str]] = []
@@ -1225,6 +1265,10 @@ PYEOF"""
   ) -> str:
     """Builds, audits, installs, and SHA-256-freezes `/tmp/verify_spec.py`.
 
+    Constraints found on the first call (the task text, before the worker
+    runs) are a floor: later planner JSON may tighten them but not drop or
+    loosen them (`SPEC_LOCK_BASELINE=0` turns this off).
+
     Planner JSON in `/tmp/spec_constraints.json` is authoritative. Regex
     extraction from `task`/`plan` is a fallback only: line-derived guesses are
     merged only when the planner produced no constraints, and explicitly
@@ -1266,6 +1310,17 @@ PYEOF"""
           "spec_constraints dropped: " + "; ".join(skipped[:10])
       )
 
+    if SPEC_LOCK_BASELINE:
+      if not self.baseline_captured:
+        self.baseline_captured = True
+        self.baseline_constraints = list(constraints)
+      elif self.baseline_constraints:
+        constraints, notes = spec_constraints.merge_with_baseline(
+            constraints, self.baseline_constraints
+        )
+        if notes:
+          await self.session.log("spec baseline: " + "; ".join(notes[:10]))
+
     deliverables = extract_deliverable_paths(plan, "", self.session.workdir)
     if raw_json:
       try:
@@ -1281,6 +1336,8 @@ PYEOF"""
               deliverables.append(p)
       except Exception:
         pass
+
+    self.spec_deliverables = list(deliverables)
 
     if not constraints:
       if upgrade_only:
@@ -1338,6 +1395,205 @@ PYEOF"""
     )
     await self.session.log(f"verify_spec gate: {note}")
     return note
+
+  async def snapshot_deliverables(self, paths: list[str]) -> list[str]:
+    """Copies existing deliverables into `OPT_SNAPSHOT_DIR`.
+
+    Args:
+      paths: Absolute candidate deliverable paths.
+
+    Returns:
+      The paths that existed and were copied (the ones `restore_deliverables`
+      can put back).
+    """
+    if not paths:
+      return []
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    snap = shlex.quote(OPT_SNAPSHOT_DIR)
+    cmd = (
+        f"rm -rf {snap} && mkdir -p {snap}\n"
+        f"for p in {quoted}; do\n"
+        f'  if [ -e "$p" ]; then cp -a --parents -- "$p" {snap}/ && echo "$p"; fi\n'
+        "done\n"
+    )
+    try:
+      res = await self.session.exec(cmd, 60)
+    except Exception as exc:
+      await self.session.log(f"optimization snapshot failed: {exc}")
+      return []
+    if res.get("exit_code") != 0:
+      await self.session.log(
+          f"optimization snapshot exited {res.get('exit_code')}: "
+          f"{(res.get('output') or '')[:300]}"
+      )
+      return []
+    return [
+        line.strip()
+        for line in (res.get("output") or "").splitlines()
+        if line.strip() in paths
+    ]
+
+  async def restore_deliverables(self, paths: list[str]) -> bool:
+    """Puts snapshotted deliverables back, overwriting the optimized ones."""
+    if not paths:
+      return False
+    quoted = " ".join(shlex.quote(p) for p in paths)
+    snap = OPT_SNAPSHOT_DIR
+    cmd = (
+        "set -e\n"
+        f"for p in {quoted}; do\n"
+        f'  src={shlex.quote(snap)}"$p"\n'
+        '  if [ -d "$src" ]; then mkdir -p "$p" && cp -af "$src/." "$p/";\n'
+        '  else mkdir -p "$(dirname "$p")" && cp -af -- "$src" "$p"; fi\n'
+        "done\n"
+    )
+    try:
+      res = await self.session.exec(cmd, 60)
+    except Exception as exc:
+      await self.session.log(f"optimization restore failed: {exc}")
+      return False
+    if res.get("exit_code") != 0:
+      await self.session.log(
+          f"optimization restore exited {res.get('exit_code')}: "
+          f"{(res.get('output') or '')[:300]}"
+      )
+      return False
+    return True
+
+  async def read_objective_report(self) -> dict[str, Any] | None:
+    """Reads and validates the worker's `objective.json`, if any."""
+    try:
+      res = await self.session.exec(
+          f"cat {shlex.quote(OBJECTIVE_REPORT_PATH)} 2>/dev/null || true", 15
+      )
+    except Exception as exc:
+      await self.session.log(f"objective report read failed: {exc}")
+      return None
+    return optimization.parse_objective_report(res.get("output") or "")
+
+  async def finish_optimization(
+      self, snapped: list[str], pre_summary: str, post_summary: str
+  ) -> tuple[str, bool, str]:
+    """Keeps the optimized design or restores the pre-optimization snapshot.
+
+    The design is kept only when the deterministic gate still passes and the
+    worker's report shows the objective improved.
+
+    Args:
+      snapped: Paths returned by `snapshot_deliverables`.
+      pre_summary: Worker summary from before the optimization round.
+      post_summary: Worker summary from after it.
+
+    Returns:
+      `(summary, kept, reason)`. When the snapshot was restored, `summary` is
+      the pre-optimization summary so it matches the files on disk.
+    """
+    _report_text, failures = await self.precheck_deliverables(
+        "", f"{pre_summary}\n{post_summary}"
+    )
+    report = await self.read_objective_report()
+    keep, reason = optimization.decide_keep(failures, report)
+    if keep:
+      return post_summary, True, reason
+    restored = await self.restore_deliverables(snapped)
+    if not restored:
+      reason += " (restore FAILED; files may be in the optimized state)"
+    return pre_summary, False, reason
+
+  async def optimization_round(
+      self,
+      task: str,
+      work_msgs: list[dict[str, Any]],
+      summary: str,
+      reserve_sec: float,
+  ) -> str:
+    """Spends spare time improving an already compliant design.
+
+    Skips unless the task states an objective, the gate passes and enough time
+    is left. The result is kept only if still compliant and measurably better;
+    otherwise the pre-optimization deliverables are restored.
+
+    Args:
+      task: The task instruction.
+      work_msgs: The worker conversation (extended in place).
+      summary: The worker's current summary.
+      reserve_sec: Seconds that must remain afterwards for the final gate.
+
+    Returns:
+      The summary matching the files left on disk.
+    """
+    objective = optimization.detect_objective(task)
+    go, why = optimization.should_optimize(
+        objective,
+        self.session.time_left(),
+        reserve_sec,
+        OPT_MIN_SECONDS,
+        OPTIMIZE_ROUND,
+    )
+    if not go:
+      await self.session.log(f"optimization round skipped: {why}")
+      return summary
+
+    _report, failures = await self.precheck_deliverables("", summary)
+    if failures:
+      await self.session.log(
+          "optimization round skipped: deliverables not yet compliant"
+      )
+      return summary
+
+    metrics_path = os.environ.get("VERIFY_METRICS_PATH", VERIFY_METRICS_DEFAULT)
+    paths = list(
+        dict.fromkeys(
+            extract_deliverable_paths("", summary, self.session.workdir)
+            + self.spec_deliverables
+            + [metrics_path]
+        )
+    )
+    snapped = await self.snapshot_deliverables(paths)
+    if not [p for p in snapped if p != metrics_path]:
+      await self.session.log(
+          "optimization round skipped: nothing could be snapshotted"
+      )
+      return summary
+    try:
+      await self.session.exec(
+          f"rm -f {shlex.quote(OBJECTIVE_REPORT_PATH)}", 15
+      )
+    except Exception:
+      pass
+
+    await self.session.log(f"optimization round: objective = {objective}")
+    work_msgs.append({
+        "role": "user",
+        "content": optimization.OPTIMIZE_PROMPT.format(
+            objective=objective,
+            constraints_path=SPEC_CONSTRAINTS_PATH,
+            metrics_path=metrics_path,
+            verify_path=VERIFY_SPEC_PATH,
+            report_path=OBJECTIVE_REPORT_PATH,
+        ),
+    })
+    new_summary = (
+        await self.run_loop(
+            work_msgs,
+            self.tools,
+            reserve_sec,
+            final=True,
+        )
+        or summary
+    )
+    kept_summary, kept, reason = await self.finish_optimization(
+        snapped, summary, new_summary
+    )
+    await self.session.log(
+        f"optimization round {'KEPT' if kept else 'REVERTED'}: {reason}"
+    )
+    if not kept:
+      work_msgs.append({
+          "role": "user",
+          "content": optimization.RESTORED_NOTE.format(reason=reason),
+      })
+    return kept_summary
 
   async def reinstall_verify_spec(self) -> bool:
     """Writes the frozen `/tmp/verify_spec.py` bytes back into the container.
@@ -1600,9 +1856,20 @@ PYEOF"""
       if self.session.time_left() is None or self.session.time_left() >= 120:
         await self.build_and_freeze_spec_suite(task, summary, upgrade_only=True)
 
+    # Optimization round: once compliant, use spare time to improve the stated
+    # objective. Reverts itself if the gate fails or the objective did not
+    # improve, and leaves time for the final gate below.
+    summary = await self.optimization_round(
+        task,
+        work_msgs,
+        summary,
+        reserve_sec=FINISH_MARGIN_SEC + until(CHECK_SHARE / 4),
+    )
+
     # Final deterministic gate: run once even when the verify loop was skipped
     # for time, and once more after the last fix round.
     final_margin = until(CHECK_SHARE / 4)
+    failures: list[str] = []
     if time_for(final_margin):
       report, failures = await self.precheck_deliverables("", summary)
       await self.session.log(f"final gate: {report[:800]}")
@@ -1630,7 +1897,9 @@ PYEOF"""
     await self.session.log(
         f"[TOKENS:TOTAL] final_prompt_tokens={self.prompt_tokens}"
     )
-    return summary or self.session.final_message
+    return append_unresolved_failures(
+        summary or self.session.final_message, failures
+    )
 
   async def run_loop(
       self,

@@ -36,13 +36,62 @@ def _opt_import(name: str) -> Any:
     return None
 
 
+_RANGE_RE = re.compile(
+    r"^\s*-?\d+(?:\.\d+)?\s*(?:-|\u2013|\u2014|to)\s*\d+(?:\.\d+)?"
+)
+_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_MIXED_FRACTION_RE = re.compile(r"(-?\d+)\s+(\d+)/(\d+)(?![\d/])")
+_FRACTION_RE = re.compile(r"(-?\d+)/(\d+)(?![\d/])")
+
+
 def _parse_number(val: Any) -> float:
+  """Parses one number from a cell or text, refusing ambiguous readings.
+
+  "1/4 in" is 0.25 and "1 1/4" is 1.25. A range like "10-15" raises instead
+  of silently returning its first end.
+  """
   if isinstance(val, (int, float)) and not isinstance(val, bool):
     return float(val)
-  m = re.search(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", str(val).replace(",", ""))
+  text = str(val).replace(",", "")
+  if _RANGE_RE.match(text):
+    raise ValueError(f"Ambiguous range, not a single value: {val!r}")
+  m = _NUMBER_RE.search(text)
   if not m:
     raise ValueError(f"No numeric value found in {val!r}")
+  mixed = _MIXED_FRACTION_RE.match(text, m.start())
+  if mixed:
+    whole, num, den = int(mixed.group(1)), int(mixed.group(2)), int(mixed.group(3))
+    if den:
+      sign = -1.0 if mixed.group(1).startswith("-") else 1.0
+      return sign * (abs(whole) + num / den)
+  frac = _FRACTION_RE.match(text, m.start())
+  if frac and int(frac.group(2)):
+    return int(frac.group(1)) / int(frac.group(2))
   return float(m.group(0))
+
+
+def _empty_cell_message(
+    openpyxl: Any, path: str, sheet_name: str, cell_ref: str
+) -> str:
+  """Explains an empty cell, flagging formulas that were never calculated."""
+  base = f"Empty cell {sheet_name}!{cell_ref} in {path}"
+  try:
+    wb = openpyxl.load_workbook(path, data_only=False, read_only=True)
+    try:
+      ws = wb[sheet_name] if sheet_name else wb.active
+      raw = ws[cell_ref].value
+    finally:
+      wb.close()
+    if isinstance(raw, str) and raw.startswith("="):
+      return (
+          f"{base}: it holds the formula {raw!r} but no calculated value is "
+          "cached (the workbook was written without being opened in a "
+          "spreadsheet app). Recalculate it, for example with LibreOffice "
+          "headless, or write the computed number as a value."
+      )
+  except Exception:
+    pass
+  return base
 
 
 def _extract_xlsx(path: str, fragment: str, query: dict[str, list[str]]) -> tuple[float, str | None]:
@@ -56,7 +105,7 @@ def _extract_xlsx(path: str, fragment: str, query: dict[str, list[str]]) -> tupl
       ws = wb[sheet_name] if sheet_name else wb.active
       val = ws[cell_ref].value
       if val is None:
-        raise ValueError(f"Empty cell {sheet_name}!{cell_ref} in {path}")
+        raise ValueError(_empty_cell_message(openpyxl, path, sheet_name, cell_ref))
       return _parse_number(val), None
     ws = wb[fragment] if fragment else wb.active
     row_q = (query.get("row") or [""])[0].strip().lower()
@@ -247,9 +296,7 @@ def sanity_check_deliverables(paths: list[str]) -> list[str]:
     elif ext == ".pdf":
       try:
         txt = _read_pdf_text(path)
-        if not txt.strip():
-          errors.append(f"PDF has no extractable text: {path}")
-        elif PLACEHOLDER_RE.search(txt):
+        if txt.strip() and PLACEHOLDER_RE.search(txt):
           errors.append(f"PDF contains placeholder text (TODO/TBD/NaN): {path}")
       except RuntimeError:
         pass
@@ -258,3 +305,20 @@ def sanity_check_deliverables(paths: list[str]) -> list[str]:
       if not model.by_type("IfcUnitAssignment"):
         errors.append(f"IFC missing IfcUnitAssignment: {path}")
   return errors
+
+
+def sanity_warnings(paths: list[str]) -> list[str]:
+  """Non-fatal observations about deliverables (never fail the spec gate)."""
+  warnings: list[str] = []
+  for path in paths:
+    if not os.path.isfile(path) or not path.lower().endswith(".pdf"):
+      continue
+    try:
+      if not _read_pdf_text(path).strip():
+        warnings.append(
+            f"PDF has no extractable text layer (drawings and scans are "
+            f"expected to look like this): {path}"
+        )
+    except RuntimeError:
+      pass
+  return warnings

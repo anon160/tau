@@ -1,0 +1,158 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for deliverable metric extraction and the frozen-script embedding."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+import deliverable_extractors as de
+import spec_constraints as sc
+
+
+class ParseNumberTest(unittest.TestCase):
+  def test_plain_and_formatted_numbers(self):
+    self.assertEqual(de._parse_number(4000), 4000.0)
+    self.assertEqual(de._parse_number("3,000 psi"), 3000.0)
+    self.assertEqual(de._parse_number("-2.5e2 kPa"), -250.0)
+
+  def test_fractions_and_mixed_numbers(self):
+    self.assertAlmostEqual(de._parse_number("1/4 in"), 0.25)
+    self.assertAlmostEqual(de._parse_number("1 1/4 in"), 1.25)
+    self.assertAlmostEqual(de._parse_number("-1/2"), -0.5)
+
+  def test_ranges_are_rejected_not_truncated(self):
+    for text in ("10-15 mm", "10 to 15 mm", "10\u201315 mm"):
+      with self.assertRaises(ValueError, msg=text):
+        de._parse_number(text)
+
+  def test_negative_number_is_not_a_range(self):
+    self.assertEqual(de._parse_number("-5 mm"), -5.0)
+
+  def test_no_number(self):
+    with self.assertRaises(ValueError):
+      de._parse_number("n/a")
+
+
+class FileExtractionTest(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+
+  def path(self, name):
+    return os.path.join(self.tmp.name, name)
+
+  def test_json_value_and_unit(self):
+    with open(self.path("m.json"), "w") as fh:
+      json.dump({"a": {"b": [{"value": 12.5, "unit": "kPa"}]}}, fh)
+    value, unit = de.extract_from_source_ref(f"json://{self.path('m.json')}#a.b.0")
+    self.assertEqual((value, unit), (12.5, "kPa"))
+
+  def test_json_missing_path_raises(self):
+    with open(self.path("m.json"), "w") as fh:
+      json.dump({"a": 1}, fh)
+    with self.assertRaises(KeyError):
+      de.extract_from_source_ref(f"json://{self.path('m.json')}#a.b")
+
+  def test_csv_row_and_column(self):
+    with open(self.path("t.csv"), "w") as fh:
+      fh.write("item,load,span\nbeam1,10,4\nbeam2,20,6\n")
+    value, _ = de.extract_from_source_ref(
+        f"csv://{self.path('t.csv')}?row=beam2&col=span"
+    )
+    self.assertEqual(value, 6.0)
+
+  def test_missing_file_is_reported(self):
+    with self.assertRaises(FileNotFoundError):
+      de.extract_from_source_ref(f"json://{self.path('nope.json')}#a")
+
+  @unittest.skipIf(de._opt_import("openpyxl") is None, "openpyxl not installed")
+  def test_xlsx_value_and_uncached_formula_message(self):
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = 5
+    ws["A2"] = "=A1*2"  # written by openpyxl, so it has no cached result
+    wb.save(self.path("x.xlsx"))
+    value, _ = de.extract_from_source_ref(
+        f"xlsx://{self.path('x.xlsx')}#{ws.title}!A1"
+    )
+    self.assertEqual(value, 5.0)
+    with self.assertRaises(ValueError) as ctx:
+      de.extract_from_source_ref(f"xlsx://{self.path('x.xlsx')}#{ws.title}!A2")
+    self.assertIn("formula", str(ctx.exception))
+    self.assertIn("Recalculate", str(ctx.exception))
+
+
+class EmbeddedExtractorsTest(unittest.TestCase):
+  """The frozen script must not depend on a module the worker can edit."""
+
+  def run_script(self, script, workdir, env_extra):
+    script_path = os.path.join(workdir, "verify_spec.py")
+    with open(script_path, "w", encoding="utf-8") as fh:
+      fh.write(script)
+    env = dict(os.environ)
+    env.update(env_extra)
+    proc = subprocess.run(
+        [sys.executable, script_path],
+        capture_output=True, text=True, env=env, timeout=30, cwd=workdir,
+    )
+    payload = json.loads(proc.stdout.strip().splitlines()[-1])
+    return proc, payload
+
+  def test_source_ref_is_read_through_embedded_extractors(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      data = os.path.join(tmp, "out.json")
+      with open(data, "w") as fh:
+        json.dump({"strength": 4500}, fh)
+      # A look-alike module planted beside the script claims everything is 9999.
+      with open(os.path.join(tmp, "deliverable_extractors.py"), "w") as fh:
+        fh.write("def extract_from_source_ref(ref):\n  return 9999.0, None\n"
+                 "def sanity_check_deliverables(paths):\n  return []\n")
+      constraint = sc.normalize_constraint({
+          "source_doc": "spec.pdf", "clause": "4.1",
+          "quantity": "compressive strength", "unit": "psi",
+          "operator": "<=", "threshold": 5000,
+          "applies_to": "compressive_strength",
+          "source_ref": f"json://{data}#strength",
+      })
+      script = sc.generate_verify_script([constraint], [])
+      proc, payload = self.run_script(
+          script, tmp,
+          {"VERIFY_METRICS_PATH": os.path.join(tmp, "none.json"),
+           "VERIFY_METRICS_TEMPLATE": os.path.join(tmp, "t.json")},
+      )
+      # 4500 <= 5000 passes; the planted 9999 would have failed.
+      self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+      self.assertTrue(payload["passed"])
+
+  def test_script_embeds_the_extractor_source(self):
+    constraint = sc.normalize_constraint({
+        "source_doc": "s", "clause": "1", "quantity": "q", "unit": "psi",
+        "operator": ">=", "threshold": 1, "applies_to": "q",
+    })
+    script = sc.generate_verify_script([constraint], [])
+    self.assertIn("extract_from_source_ref", script)
+    self.assertNotIn("__DEXT_SOURCE__", script)
+
+
+if __name__ == "__main__":
+  unittest.main()
