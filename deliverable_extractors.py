@@ -272,6 +272,87 @@ def extract_from_source_ref(source_ref: str) -> tuple[float, str | None]:
   raise ValueError(f"Unsupported source_ref scheme: {scheme!r}")
 
 
+_STEP_DEF_RE = re.compile(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*)\)\s*;\s*$", re.S)
+_STEP_STR_RE = re.compile(r"'(?:''|[^'])*'")
+_STEP_REF_RE = re.compile(r"#(\d+)")
+# Entities whose trailing (...) list argument holds entity references, not scalars.
+_STEP_REF_LIST_TYPES = {
+    "IFCSHAPEREPRESENTATION",
+    "IFCPRODUCTDEFINITIONSHAPE",
+    "IFCUNITASSIGNMENT",
+    "IFCRELAGGREGATES",
+    "IFCRELCONTAINEDINSPATIALSTRUCTURE",
+    "IFCRELDEFINESBYPROPERTIES",
+    "IFCPROPERTYSET",
+    "IFCPROJECT",
+}
+
+
+def _check_ifc_step_stdlib(path: str) -> list[str]:
+  """Lightweight ISO-10303-21 STEP validator when ifcopenshell is absent."""
+  errors: list[str] = []
+  with open(path, "r", encoding="utf-8", errors="replace") as fh:
+    raw = fh.read()
+  stripped = raw.strip()
+  if not stripped.startswith("ISO-10303-21;") or not stripped.endswith(
+      "END-ISO-10303-21;"
+  ):
+    return [f"IFC missing ISO-10303-21 header/footer: {path}"]
+  m_data = re.search(r"\bDATA\s*;(.*?)\bENDSEC\s*;", raw, re.S)
+  if not m_data:
+    return [f"IFC missing DATA; ... ENDSEC; section: {path}"]
+
+  data_block = m_data.group(1)
+  defined: set[int] = set()
+  entities: list[tuple[int, str, str]] = []
+  has_project = False
+  has_units = False
+  for stmt in data_block.split(";"):
+    s = stmt.strip()
+    if not s:
+      continue
+    m = _STEP_DEF_RE.match(s + ";")
+    if not m:
+      errors.append(f"IFC malformed STEP entity in {path}: {s[:80]!r}")
+      break
+    eid, etype, args = int(m.group(1)), m.group(2).upper(), m.group(3)
+    if eid in defined:
+      errors.append(f"IFC duplicate entity #{eid} in {path}")
+    defined.add(eid)
+    entities.append((eid, etype, args))
+    if etype == "IFCPROJECT":
+      has_project = True
+    elif etype == "IFCUNITASSIGNMENT":
+      has_units = True
+
+  if not has_project:
+    errors.append(f"IFC missing IFCPROJECT: {path}")
+  if not has_units:
+    errors.append(f"IFC missing IfcUnitAssignment: {path}")
+
+  for eid, etype, args in entities:
+    no_strings = _STEP_STR_RE.sub("''", args)
+    for ref in _STEP_REF_RE.findall(no_strings):
+      if int(ref) not in defined:
+        errors.append(
+            f"IFC #{eid} ({etype}) references undefined #{ref} in {path}"
+        )
+        break
+    if etype in _STEP_REF_LIST_TYPES:
+      # Catch bare integers inside flat reference lists like (23) instead of (#23).
+      for lst in re.finditer(r"(?<!\()\(([^()]+)\)(?!\))", no_strings):
+        items = [x.strip() for x in lst.group(1).split(",") if x.strip()]
+        if items and all(re.fullmatch(r"(?:#\d+|\d+)", x) for x in items):
+          bad = [x for x in items if not x.startswith("#")]
+          if bad:
+            errors.append(
+                f"IFC #{eid} ({etype}) has unprefixed entity reference(s) "
+                f"{bad} (missing '#') in {path}"
+            )
+            break
+  return errors
+
+
 def sanity_check_deliverables(paths: list[str]) -> list[str]:
   """Runs deterministic content sanity checks on `.xlsx`, `.pdf`, and `.ifc` deliverables."""
   errors: list[str] = []
@@ -300,10 +381,16 @@ def sanity_check_deliverables(paths: list[str]) -> list[str]:
           errors.append(f"PDF contains placeholder text (TODO/TBD/NaN): {path}")
       except RuntimeError:
         pass
-    elif ext == ".ifc" and ifcopenshell is not None:
-      model = ifcopenshell.open(path)
-      if not model.by_type("IfcUnitAssignment"):
-        errors.append(f"IFC missing IfcUnitAssignment: {path}")
+    elif ext == ".ifc":
+      if ifcopenshell is not None:
+        try:
+          model = ifcopenshell.open(path)
+          if not model.by_type("IfcUnitAssignment"):
+            errors.append(f"IFC missing IfcUnitAssignment: {path}")
+        except Exception as exc:
+          errors.append(f"IFC failed to parse ({exc}): {path}")
+      else:
+        errors.extend(_check_ifc_step_stdlib(path))
   return errors
 
 

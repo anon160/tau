@@ -154,5 +154,40 @@ class EmbeddedExtractorsTest(unittest.TestCase):
     self.assertNotIn("__DEXT_SOURCE__", script)
 
 
+class IfcSanityTest(unittest.TestCase):
+
+  def _step(self, rep_ref: str) -> str:
+    return (
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('1',$,'p',$,$,$,$,$,#2);\n"
+        "#2=IFCUNITASSIGNMENT((#3));\n"
+        "#3=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);\n"
+        f"#4=IFCSHAPEREPRESENTATION($,'Body','SweptSolid',({rep_ref}));\n"
+        "#5=IFCEXTRUDEDAREASOLID($,$,$,8.0);\n"
+        "ENDSEC;\nEND-ISO-10303-21;\n"
+    )
+
+  def test_valid_ifc_step_passes_stdlib_check(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      p = os.path.join(tmp, "ok.ifc")
+      with open(p, "w") as fh:
+        fh.write(self._step("#5"))
+      self.assertEqual(de._check_ifc_step_stdlib(p), [])
+
+  def test_unprefixed_entity_ref_and_undefined_ref_caught(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      p = os.path.join(tmp, "bad.ifc")
+      with open(p, "w") as fh:
+        fh.write(self._step("5"))
+      errs = de._check_ifc_step_stdlib(p)
+      self.assertTrue(any("unprefixed entity reference" in e for e in errs), errs)
+
+      p2 = os.path.join(tmp, "dangling.ifc")
+      with open(p2, "w") as fh:
+        fh.write(self._step("#999"))
+      errs2 = de._check_ifc_step_stdlib(p2)
+      self.assertTrue(any("undefined #999" in e for e in errs2), errs2)
+
+
 if __name__ == "__main__":
   unittest.main()
