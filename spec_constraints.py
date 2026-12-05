@@ -30,6 +30,7 @@ import ast
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 import re
 from typing import Any
@@ -567,6 +568,139 @@ def parse_constraints_from_text(
         continue
       seen.add(key)
       found.append(constraint)
+  return found
+
+
+_JSON_UNIT_SUFFIXES: dict[str, str] = {
+    "m": "m",
+    "mm": "mm",
+    "cm": "cm",
+    "km": "km",
+    "ft": "ft",
+    "in": "in",
+    "m2": "m2",
+    "sqm": "m2",
+    "m3": "m3",
+    "psi": "psi",
+    "kpa": "kPa",
+    "mpa": "MPa",
+    "psf": "psf",
+    "kw": "kW",
+    "mw": "MW",
+    "kva": "kVA",
+    "pct": "percent",
+    "percent": "percent",
+    "s": "s",
+    "sec": "s",
+    "hr": "hour",
+    "hrs": "hour",
+    "h": "hour",
+}
+_JSON_SKIP_PATHS = {"output_schema", "schema", "example", "examples", "sample"}
+
+
+def _json_key_constraint(key: str) -> tuple[str, str, str] | None:
+  """Infers `(operator, unit, metric_slug)` from a JSON key name, or `None`."""
+  low = key.lower().strip()
+  parts = [p for p in re.split(r"[^a-z0-9]+", low) if p]
+  if not parts:
+    return None
+  unit = "dimensionless"
+  if parts[-1] in _JSON_UNIT_SUFFIXES and len(parts) >= 2:
+    unit = _JSON_UNIT_SUFFIXES[parts[-1]]
+    core = parts[:-1]
+  else:
+    core = parts
+  if not core:
+    return None
+  op = ""
+  if core[0] in ("min", "minimum"):
+    op = ">="
+  elif core[0] in ("max", "maximum"):
+    op = "<="
+  elif core[-1] in ("min", "minimum", "setback", "buffer", "clearance", "separation"):
+    op = ">="
+  elif core[-1] in ("max", "maximum", "limit", "cap"):
+    op = "<="
+  elif any(w in core for w in ("setback", "buffer", "clearance", "separation")):
+    op = ">="
+  if not op:
+    return None
+  # Require a known unit suffix unless the key explicitly uses min/max/limit/cap.
+  if unit == "dimensionless" and core[0] not in ("min", "minimum", "max", "maximum") and core[-1] not in ("min", "max", "limit", "cap"):
+    return None
+  slug = "_".join(core)
+  return op, unit, slug
+
+
+def parse_constraints_from_json(
+    raw_json: str, source_doc: str = "json_spec"
+) -> list[Constraint]:
+  """Deterministically extracts numeric bound keys from structured JSON specs."""
+  try:
+    data = json.loads(raw_json)
+  except Exception:
+    return []
+  found: list[Constraint] = []
+  seen: set[tuple[str, str, float, str]] = set()
+
+  def walk(node: Any, path: list[str]) -> None:
+    if isinstance(node, dict):
+      for k, v in node.items():
+        ks = str(k)
+        if ks.lower() in _JSON_SKIP_PATHS:
+          continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+          inferred = _json_key_constraint(ks)
+          if inferred is not None:
+            op, unit, slug = inferred
+            if not math.isfinite(float(v)):
+              continue
+            try:
+              c = normalize_constraint({
+                  "source_doc": source_doc,
+                  "clause": ".".join(path + [ks]),
+                  "quantity": slug.replace("_", " "),
+                  "unit": unit,
+                  "operator": op,
+                  "threshold": float(v),
+                  "applies_to": slug,
+                  "source": "deterministic",
+              })
+              key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
+              if key not in seen:
+                seen.add(key)
+                found.append(c)
+            except Exception:
+              pass
+        elif isinstance(v, (dict, list)):
+          walk(v, path + [ks])
+    elif isinstance(node, list):
+      for idx, item in enumerate(node[:50]):
+        if isinstance(item, (dict, list)):
+          walk(item, path + [f"[{idx}]"])
+
+  walk(data, [])
+  return found
+
+
+def parse_workspace_corpus(corpus: dict[str, str]) -> list[Constraint]:
+  """Extracts deterministic constraints from `{filename: content}` input files."""
+  found: list[Constraint] = []
+  seen: set[tuple[str, str, float, str]] = set()
+  for name, text in (corpus or {}).items():
+    if not text:
+      continue
+    items = (
+        parse_constraints_from_json(text, source_doc=name)
+        if name.lower().endswith(".json")
+        else parse_constraints_from_text(text, source_doc=name)
+    )
+    for c in items:
+      key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
+      if key not in seen:
+        seen.add(key)
+        found.append(c)
   return found
 
 

@@ -596,5 +596,34 @@ class AuditAndPromptTest(unittest.TestCase):
     )
 
 
+class WorkspaceExtractionTest(unittest.TestCase):
+
+  def test_json_spec_keys_and_schema_skipping(self):
+    raw = json.dumps({
+        "site": {"setback_m": 18.0, "wetland_buffer_m": 8.0},
+        "objective": {"max_weighted_utility_m": 473.0, "max_noise_dba": 42.35},
+        "output_schema": {"max_items": 999},
+    })
+    items = sc.parse_constraints_from_json(raw, source_doc="agent_view.json")
+    by_key = {c.applies_to: c for c in items}
+    self.assertEqual(by_key["setback"].operator, ">=")
+    self.assertEqual(by_key["setback"].normalized_value, 18.0)
+    self.assertEqual(by_key["wetland_buffer"].normalized_value, 8.0)
+    self.assertEqual(by_key["max_weighted_utility"].operator, "<=")
+    self.assertEqual(by_key["max_weighted_utility"].threshold, 473.0)
+    self.assertEqual(by_key["max_noise_dba"].operator, "<=")
+    self.assertNotIn("max_items", by_key)
+
+  def test_parse_workspace_corpus_combines_text_and_json(self):
+    corpus = {
+        "Task.md": "Concrete compressive strength >= 4000 psi.",
+        "agent_view.json": json.dumps({"constraints": {"min_clearance_m": 28.0}}),
+    }
+    items = sc.parse_workspace_corpus(corpus)
+    keys = {c.applies_to for c in items}
+    self.assertIn("concrete_compressive_strength", keys)
+    self.assertIn("min_clearance", keys)
+
+
 if __name__ == "__main__":
   unittest.main()

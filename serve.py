@@ -56,6 +56,7 @@ SPEC_LOCK_BASELINE = os.environ.get("SPEC_LOCK_BASELINE", "1") != "0"
 # the task states an objective, the gate already passes and time remains.
 OPTIMIZE_ROUND = os.environ.get("OPTIMIZE_ROUND", "1") != "0"
 OPT_MIN_SECONDS = float(os.environ.get("OPT_MIN_SECONDS", "600"))
+OPT_MAX_TURNS = int(os.environ.get("OPT_MAX_TURNS", "60"))
 OBJECTIVE_REPORT_PATH = os.environ.get(
     "OBJECTIVE_REPORT_PATH", "/tmp/objective.json"
 )
@@ -963,6 +964,7 @@ class Agent:
     # planner JSON can tighten these but not drop or loosen them.
     self.baseline_constraints: list = []
     self.baseline_captured: bool = False
+    self.spec_corpus: dict[str, str] | None = None
     # Deliverable paths named in spec_constraints.json, for snapshotting.
     self.spec_deliverables: list[str] = []
     self.spec_gate_error: str = ""
@@ -1188,6 +1190,17 @@ for p in paths:
   except Exception as exc:
     failed.append(f"INVALID FORMAT ({{p}}): {{exc}}")
 
+try:
+  import sys as _sys
+  if "/tmp" not in _sys.path:
+    _sys.path.insert(0, "/tmp")
+  import deliverable_extractors as _dext
+  for _err in _dext.sanity_check_deliverables(paths):
+    if _err not in failed:
+      failed.append(_err)
+except Exception:
+  pass
+
 print(json.dumps({{"passed": passed, "failed": failed}}))
 PYEOF"""
     try:
@@ -1260,6 +1273,59 @@ PYEOF"""
       return ""
     return (result.get("output") or "").strip()
 
+  async def collect_spec_corpus(self) -> dict[str, str]:
+    """Collects text/JSON from non-output workspace input files once."""
+    if self.spec_corpus is not None:
+      return self.spec_corpus
+    script = """python3 - <<'PYEOF'
+import json, os, subprocess, sys
+workdir = os.getcwd()
+skip_dirs = {"output", "submission", "deliverables", ".git", "__pycache__", "node_modules", ".venv"}
+text_exts = {".md", ".txt", ".json"}
+doc_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
+corpus = {}
+candidates = []
+for root, dirs, files in os.walk(workdir):
+  dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
+  for fn in sorted(files):
+    p = os.path.join(root, fn)
+    ext = os.path.splitext(fn)[1].lower()
+    if ext not in text_exts and ext not in doc_exts:
+      continue
+    try:
+      if os.path.getsize(p) > 512 * 1024:
+        continue
+    except OSError:
+      continue
+    candidates.append((os.path.relpath(p, workdir), p, ext))
+for rel, p, ext in candidates[:12]:
+  try:
+    if ext in text_exts:
+      with open(p, "r", encoding="utf-8", errors="replace") as fh:
+        corpus[rel] = fh.read(30000)
+    elif os.path.isfile("/tmp/ple_extract.py"):
+      r = subprocess.run(
+          [sys.executable, "/tmp/ple_extract.py", "--extract", p, "--max-chars", "30000"],
+          capture_output=True, text=True, timeout=15,
+      )
+      if r.returncode == 0 and r.stdout.strip():
+        corpus[rel] = r.stdout[:30000]
+  except Exception:
+    pass
+print(json.dumps(corpus))
+PYEOF"""
+    corpus: dict[str, str] = {}
+    try:
+      res = await self.session.exec(script, 30)
+      if res.get("exit_code") == 0 and (res.get("output") or "").strip():
+        parsed = json.loads((res.get("output") or "").strip().splitlines()[-1])
+        if isinstance(parsed, dict):
+          corpus = {str(k): str(v) for k, v in parsed.items() if v}
+    except Exception:
+      corpus = {}
+    self.spec_corpus = corpus
+    return corpus
+
   async def build_and_freeze_spec_suite(
       self, task: str, plan: str, upgrade_only: bool = False
   ) -> str:
@@ -1296,6 +1362,18 @@ PYEOF"""
     det_constraints = spec_constraints.parse_constraints_from_text(
         f"{task}\n{plan}", source_doc="task_and_plan"
     )
+    corpus = await self.collect_spec_corpus()
+    if corpus:
+      ws_constraints = spec_constraints.parse_workspace_corpus(corpus)
+      existing = {
+          (c.applies_to, c.operator, c.threshold, c.unit.lower())
+          for c in det_constraints
+      }
+      for c in ws_constraints:
+        key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
+        if key not in existing:
+          existing.add(key)
+          det_constraints.append(c)
     skipped: list[str] = []
     try:
       constraints, skipped = spec_constraints.load_and_merge_constraints(
@@ -1579,6 +1657,7 @@ PYEOF"""
             self.tools,
             reserve_sec,
             final=True,
+            max_turns=OPT_MAX_TURNS,
         )
         or summary
     )

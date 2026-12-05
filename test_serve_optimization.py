@@ -215,7 +215,7 @@ class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(out.startswith("post"))
     self.assertEqual(self.read(self.design), "design v2")
     self.assertEqual(len(calls), 1)
-    self.assertNotIn("max_turns", calls[0]["kwargs"])
+    self.assertEqual(calls[0]["kwargs"]["max_turns"], serve.OPT_MAX_TURNS)
     prompt = msgs[-1]["content"]
     self.assertIn("Minimise the total installed cost.", prompt)
     self.assertIn(self.report_path, prompt)
