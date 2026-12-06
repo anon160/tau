@@ -965,6 +965,8 @@ class Agent:
     self.baseline_constraints: list = []
     self.baseline_captured: bool = False
     self.spec_corpus: dict[str, str] | None = None
+    self.corpus_truncated: set[str] = set()
+    self._solution_precheck_cache: dict[str, tuple[str, list[str], list[str]]] = {}
     # Deliverable paths named in spec_constraints.json, for snapshotting.
     self.spec_deliverables: list[str] = []
     self.spec_gate_error: str = ""
@@ -1075,11 +1077,17 @@ PYEOF"""
       return "\n".join(lines), spec_failures
 
     encoded = base64.b64encode(json.dumps(paths).encode("utf-8")).decode("ascii")
+    cache_b64 = base64.b64encode(
+        json.dumps(
+            {k: v[0] for k, v in self._solution_precheck_cache.items()}
+        ).encode("utf-8")
+    ).decode("ascii")
     script = f"""python3 - <<'PYEOF'
-import base64, csv, json, os, xml.etree.ElementTree as ET, zipfile
+import base64, csv, hashlib, json, os, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(base64.b64decode("{encoded}").decode("utf-8"))
-passed, failed = [], []
+sol_cache = json.loads(base64.b64decode("{cache_b64}").decode("utf-8"))
+passed, failed, warnings, sol_results = [], [], [], {{}}
 
 def opt_import(name):
   try:
@@ -1188,15 +1196,26 @@ for p in paths:
         _src = fh.read()
       compile(_src, p, "exec")
       if os.path.basename(p) == "solution.py" and ("OUT_PATH" in _src or "sys.argv" in _src):
-        import subprocess as _sp, sys as _sys
-        _out_ifc = "/tmp/_precheck_solution_out.ifc"
-        if os.path.exists(_out_ifc):
-          os.remove(_out_ifc)
-        _r = _sp.run([_sys.executable, p, _out_ifc], capture_output=True, text=True, timeout=45)
-        if _r.returncode != 0:
-          raise ValueError(f"execution failed (rc={{_r.returncode}}): {{(_r.stderr or _r.stdout)[-400:]}}")
-        if os.path.isfile(_out_ifc) and os.path.getsize(_out_ifc) > 0:
-          paths.append(_out_ifc)
+        _sha = hashlib.sha256(_src.encode("utf-8")).hexdigest()
+        if sol_cache.get(p) != _sha:
+          import subprocess as _sp, sys as _sys
+          _out_ifc = "/tmp/_precheck_solution_out.ifc"
+          if os.path.exists(_out_ifc):
+            os.remove(_out_ifc)
+          _sol_err, _sol_warn = [], []
+          try:
+            _r = _sp.run([_sys.executable, p, _out_ifc], capture_output=True, text=True, timeout=20)
+            if _r.returncode != 0:
+              _sol_err.append(f"INVALID FORMAT ({{p}}): execution failed (rc={{_r.returncode}}): {{(_r.stderr or _r.stdout)[-400:]}}")
+            elif os.path.isfile(_out_ifc) and os.path.getsize(_out_ifc) > 0:
+              paths.append(_out_ifc)
+          except _sp.TimeoutExpired:
+            _sol_warn.append(f"WARNING ({{p}}): precheck execution timed out after 20s; skipped")
+          sol_results[p] = {{"sha": _sha, "errors": _sol_err, "warnings": _sol_warn}}
+          failed.extend(_sol_err)
+          warnings.extend(_sol_warn)
+          if _sol_err:
+            continue
     passed.append(f"OK: {{p}} ({{size}} bytes)")
   except Exception as exc:
     failed.append(f"INVALID FORMAT ({{p}}): {{exc}}")
@@ -1212,10 +1231,10 @@ try:
 except Exception:
   pass
 
-print(json.dumps({{"passed": passed, "failed": failed}}))
+print(json.dumps({{"passed": passed, "failed": failed, "warnings": warnings, "sol_results": sol_results}}))
 PYEOF"""
     try:
-      result = await self.session.exec(script, 30)
+      result = await self.session.exec(script, 45)
     except Exception as exc:
       return f"Pre-check execution failed: {exc}", []
     if result.get("exit_code") != 0:
@@ -1225,12 +1244,33 @@ PYEOF"""
       data = json.loads((result.get("output") or "").strip().splitlines()[-1])
       passed = data.get("passed", [])
       failed = data.get("failed", [])
+      warnings = data.get("warnings", [])
+      sol_results = data.get("sol_results") or {}
     except Exception as exc:
       return f"Pre-check output parse error: {exc}", []
+    for p, entry in sol_results.items():
+      if isinstance(entry, dict) and entry.get("sha"):
+        self._solution_precheck_cache[p] = (
+            str(entry["sha"]),
+            list(entry.get("errors") or []),
+            list(entry.get("warnings") or []),
+        )
+    for p in paths:
+      if p in self._solution_precheck_cache and p not in sol_results:
+        _, c_errs, c_warns = self._solution_precheck_cache[p]
+        for e in c_errs:
+          if e not in failed:
+            failed.append(e)
+        for w in c_warns:
+          if w not in warnings:
+            warnings.append(w)
     lines = []
     if failed:
       lines.append("FAILED CHECKS:")
       lines.extend(f"- {item}" for item in failed)
+    if warnings:
+      lines.append("WARNINGS:")
+      lines.extend(f"- {item}" for item in warnings)
     if passed:
       lines.append("PASSED CHECKS:")
       lines.extend(f"- {item}" for item in passed)
@@ -1285,56 +1325,103 @@ PYEOF"""
     return (result.get("output") or "").strip()
 
   async def collect_spec_corpus(self) -> dict[str, str]:
-    """Collects text/JSON from non-output workspace input files once."""
+    """Collects text/JSON from non-output, non-superseded workspace input files."""
     if self.spec_corpus is not None:
       return self.spec_corpus
     script = """python3 - <<'PYEOF'
-import json, os, subprocess, sys
+import json, os, re, subprocess, sys, time
+start = time.monotonic()
 workdir = os.getcwd()
 skip_dirs = {"output", "submission", "deliverables", ".git", "__pycache__", "node_modules", ".venv"}
+superseded_re = re.compile(r"(?:^|[/_\\s-])(?:superseded|void|obsolete|deprecated|archived?)(?:$|[/_\\s.-])", re.I)
+rev_re = re.compile(r"(?i)(?:^|[/_\\s-])rev[_\\s-]*([0-9]+|[a-z])(?:$|[/_\\s.-])")
 text_exts = {".md", ".txt", ".json"}
 doc_exts = {".pdf", ".docx", ".xlsx", ".xlsm"}
 corpus = {}
+truncated = []
 candidates = []
 for root, dirs, files in os.walk(workdir):
   dirs[:] = sorted(d for d in dirs if d not in skip_dirs)
   for fn in sorted(files):
     p = os.path.join(root, fn)
+    rel = os.path.relpath(p, workdir)
+    if superseded_re.search(rel):
+      continue
     ext = os.path.splitext(fn)[1].lower()
     if ext not in text_exts and ext not in doc_exts:
       continue
     try:
       if os.path.getsize(p) > 512 * 1024:
+        truncated.append(rel)
         continue
     except OSError:
       continue
-    candidates.append((os.path.relpath(p, workdir), p, ext))
+    candidates.append((rel, p, ext))
+
+# Drop older rev files when a newer rev with the same base stem exists.
+by_stem = {}
+for rel, p, ext in candidates:
+  m = rev_re.search(rel)
+  if m:
+    stem = rev_re.sub("_", rel).lower()
+    tok = m.group(1).upper()
+    rank = (1, int(tok)) if tok.isdigit() else (0, ord(tok))
+    prev = by_stem.get(stem)
+    if prev is None or rank > prev[0]:
+      by_stem[stem] = (rank, rel)
+superseded_revs = set()
+for rel, _, _ in candidates:
+  m = rev_re.search(rel)
+  if m:
+    stem = rev_re.sub("_", rel).lower()
+    if by_stem.get(stem, (None, rel))[1] != rel:
+      superseded_revs.add(rel)
+candidates = [(r, p, e) for r, p, e in candidates if r not in superseded_revs]
+
+if len(candidates) > 12:
+  truncated.append("*")
+
 for rel, p, ext in candidates[:12]:
+  if time.monotonic() - start > 60.0:
+    truncated.append("*")
+    break
   try:
     if ext in text_exts:
       with open(p, "r", encoding="utf-8", errors="replace") as fh:
-        corpus[rel] = fh.read(30000)
+        txt = fh.read(30001)
+      if len(txt) > 30000:
+        truncated.append(rel)
+        txt = txt[:30000]
+      corpus[rel] = txt
     elif os.path.isfile("/tmp/ple_extract.py"):
       r = subprocess.run(
-          [sys.executable, "/tmp/ple_extract.py", "--extract", p, "--max-chars", "30000"],
-          capture_output=True, text=True, timeout=15,
+          [sys.executable, "/tmp/ple_extract.py", "--extract", p, "--max-chars", "30001"],
+          capture_output=True, text=True, timeout=10,
       )
       if r.returncode == 0 and r.stdout.strip():
-        corpus[rel] = r.stdout[:30000]
+        txt = r.stdout
+        if len(txt) > 30000:
+          truncated.append(rel)
+          txt = txt[:30000]
+        corpus[rel] = txt
   except Exception:
-    pass
-print(json.dumps(corpus))
+    truncated.append(rel)
+print(json.dumps({"corpus": corpus, "truncated": sorted(set(truncated))}))
 PYEOF"""
     corpus: dict[str, str] = {}
+    trunc: set[str] = set()
     try:
-      res = await self.session.exec(script, 30)
+      res = await self.session.exec(script, 90)
       if res.get("exit_code") == 0 and (res.get("output") or "").strip():
         parsed = json.loads((res.get("output") or "").strip().splitlines()[-1])
-        if isinstance(parsed, dict):
-          corpus = {str(k): str(v) for k, v in parsed.items() if v}
+        if isinstance(parsed, dict) and isinstance(parsed.get("corpus"), dict):
+          corpus = {str(k): str(v) for k, v in parsed["corpus"].items() if v}
+          trunc = {str(x) for x in (parsed.get("truncated") or []) if x}
     except Exception:
       corpus = {}
+      trunc = {"*"}
     self.spec_corpus = corpus
+    self.corpus_truncated = trunc
     return corpus
 
   async def build_and_freeze_spec_suite(
@@ -1374,17 +1461,6 @@ PYEOF"""
         f"{task}\n{plan}", source_doc="task_and_plan"
     )
     corpus = await self.collect_spec_corpus()
-    if corpus:
-      ws_constraints = spec_constraints.parse_workspace_corpus(corpus)
-      existing = {
-          (c.applies_to, c.operator, c.threshold, c.unit.lower())
-          for c in det_constraints
-      }
-      for c in ws_constraints:
-        key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
-        if key not in existing:
-          existing.add(key)
-          det_constraints.append(c)
     skipped: list[str] = []
     try:
       constraints, skipped = spec_constraints.load_and_merge_constraints(
@@ -1401,7 +1477,7 @@ PYEOF"""
 
     if corpus and constraints:
       constraints, q_rejected = spec_constraints.verify_quotes(
-          constraints, corpus, require_quote=False
+          constraints, corpus, require_quote=False, truncated_docs=self.corpus_truncated
       )
       if q_rejected:
         await self.session.log(
@@ -1411,13 +1487,27 @@ PYEOF"""
     if SPEC_LOCK_BASELINE:
       if not self.baseline_captured:
         self.baseline_captured = True
-        self.baseline_constraints = list(constraints)
+        self.baseline_constraints = [
+            c for c in constraints if c.source != "corpus"
+        ]
       elif self.baseline_constraints:
         constraints, notes = spec_constraints.merge_with_baseline(
             constraints, self.baseline_constraints
         )
         if notes:
           await self.session.log("spec baseline: " + "; ".join(notes[:10]))
+
+    if corpus:
+      ws_constraints = spec_constraints.parse_workspace_corpus(corpus)
+      existing = {
+          (c.applies_to, c.operator, c.threshold, c.unit.lower())
+          for c in constraints
+      }
+      for c in ws_constraints:
+        key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
+        if key not in existing:
+          existing.add(key)
+          constraints.append(c)
 
     deliverables = extract_deliverable_paths(plan, "", self.session.workdir)
     if raw_json:

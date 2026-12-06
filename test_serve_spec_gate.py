@@ -43,6 +43,7 @@ class FakeSession:
   async def exec(self, command: str, timeout: float = 120) -> dict:
     proc = subprocess.run(
         ["bash", "-lc", command],
+        cwd=self.workdir,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -263,6 +264,59 @@ class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertIn("No candidate deliverable paths", report)
     self.assertIn("SPEC GATE FAILED", report)
     self.assertEqual(len(failures), 1)
+
+  async def test_corpus_constraints_excluded_from_baseline_lock(self):
+    with open(os.path.join(self.workdir, "config.json"), "w", encoding="utf-8") as fh:
+      json.dump({"max_iterations": 100, "cap": 5}, fh)
+    with open(os.path.join(self.workdir, "notes.md"), "w", encoding="utf-8") as fh:
+      fh.write("Concrete compressive strength >= 4000 psi.\n")
+    await self.agent.build_and_freeze_spec_suite(
+        "Voltage drop shall not exceed 3 %.", "plan"
+    )
+    baseline_keys = {c.applies_to for c in self.agent.baseline_constraints}
+    self.assertIn("voltage_drop", baseline_keys)
+    self.assertNotIn("concrete_compressive_strength", baseline_keys)
+    self.assertNotIn("max_iterations", baseline_keys)
+    self.assertNotIn("cap", baseline_keys)
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({"voltage_drop": {"value": 2.0, "unit": "%"}}, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE PASSED", report)
+    self.assertEqual(failures, [])
+
+  async def test_superseded_document_skipped_by_collect_spec_corpus(self):
+    with open(os.path.join(self.workdir, "spec_rev_a_superseded.md"), "w", encoding="utf-8") as fh:
+      fh.write("Beam depth >= 2 in.\n")
+    with open(os.path.join(self.workdir, "spec_rev_b.md"), "w", encoding="utf-8") as fh:
+      fh.write("Beam depth >= 1.5 in.\n")
+    with open(os.path.join(self.workdir, "drawing_rev1.md"), "w", encoding="utf-8") as fh:
+      fh.write("Old drawing.\n")
+    with open(os.path.join(self.workdir, "drawing_rev2.md"), "w", encoding="utf-8") as fh:
+      fh.write("Current drawing.\n")
+    corpus = await self.agent.collect_spec_corpus()
+    self.assertNotIn("spec_rev_a_superseded.md", corpus)
+    self.assertIn("spec_rev_b.md", corpus)
+    self.assertNotIn("drawing_rev1.md", corpus)
+    self.assertIn("drawing_rev2.md", corpus)
+
+  async def test_solution_py_precheck_caches_by_sha256(self):
+    sol_path = os.path.join(self.workdir, "solution.py")
+    log_path = os.path.join(self.workdir, "runs.txt")
+    with open(sol_path, "w", encoding="utf-8") as fh:
+      fh.write(
+          "import sys\n_ = sys.argv\n"
+          f"with open({log_path!r}, 'a') as f:\n    f.write('run\\n')\n"
+      )
+    summary = f"Implemented {sol_path}"
+    await self.agent.precheck_deliverables("", summary)
+    await self.agent.precheck_deliverables("", summary)
+    with open(log_path, "r", encoding="utf-8") as fh:
+      self.assertEqual(len(fh.readlines()), 1)
+    with open(sol_path, "a", encoding="utf-8") as fh:
+      fh.write("# changed\n")
+    await self.agent.precheck_deliverables("", summary)
+    with open(log_path, "r", encoding="utf-8") as fh:
+      self.assertEqual(len(fh.readlines()), 2)
 
 
 class UnresolvedFailureNoteTest(unittest.TestCase):

@@ -611,8 +611,37 @@ class WorkspaceExtractionTest(unittest.TestCase):
     self.assertEqual(by_key["wetland_buffer"].normalized_value, 8.0)
     self.assertEqual(by_key["max_weighted_utility"].operator, "<=")
     self.assertEqual(by_key["max_weighted_utility"].threshold, 473.0)
-    self.assertEqual(by_key["max_noise_dba"].operator, "<=")
+    self.assertEqual(by_key["max_noise"].operator, "<=")
+    self.assertEqual(by_key["max_noise"].unit, "dBA")
     self.assertNotIn("max_items", by_key)
+
+  def test_json_config_denylist_directions_and_mw(self):
+    raw = json.dumps({
+        "config": {
+            "max_iterations": 100,
+            "max_runtime_s": 300,
+            "min_samples": 10,
+            "cap": 5,
+        },
+        "bounds": {
+            "lower_limit_m": 2.5,
+            "upper_limit_m": 9.5,
+            "floor_clearance_m": 3.0,
+            "max_power_mw": 12.0,
+        },
+    })
+    items = sc.parse_constraints_from_json(raw, source_doc="cfg.json")
+    by_key = {c.applies_to: c for c in items}
+    for ignored in ("max_iterations", "max_runtime", "min_samples", "cap"):
+      self.assertNotIn(ignored, by_key)
+    self.assertEqual(by_key["lower_limit"].operator, ">=")
+    self.assertEqual(by_key["lower_limit"].normalized_value, 2.5)
+    self.assertEqual(by_key["upper_limit"].operator, "<=")
+    self.assertEqual(by_key["upper_limit"].normalized_value, 9.5)
+    self.assertEqual(by_key["floor_clearance"].operator, ">=")
+    self.assertNotIn("max_power", by_key)
+    if "max_power_mw" in by_key:
+      self.assertNotEqual(by_key["max_power_mw"].unit, "MW")
 
   def test_parse_workspace_corpus_combines_text_and_json(self):
     corpus = {
@@ -623,6 +652,39 @@ class WorkspaceExtractionTest(unittest.TestCase):
     keys = {c.applies_to for c in items}
     self.assertIn("concrete_compressive_strength", keys)
     self.assertIn("min_clearance", keys)
+    self.assertTrue(all(c.source == "corpus" for c in items))
+
+  def test_corpus_constraints_advisory_in_verify_script(self):
+    corpus = {"notes.md": "Concrete compressive strength >= 4000 psi."}
+    items = sc.parse_workspace_corpus(corpus)
+    script = sc.generate_verify_script(items, [])
+    ns: dict = {}
+    exec(script, ns)
+    ns["METRICS_PATH"] = "/nonexistent/deliverable_metrics.json"
+    errors, _checked = ns["check_constraints"]()
+    self.assertEqual(errors, [])
+    warnings = ns["check_warnings"]()
+    self.assertTrue(any("concrete_compressive_strength" in w for w in warnings), warnings)
+
+  def test_verify_quotes_respects_truncated_docs(self):
+    c = sc.normalize_constraint({
+        "applies_to": "beam_depth",
+        "operator": ">=",
+        "threshold": 1.5,
+        "unit": "in",
+        "clause": "1",
+        "quantity": "beam depth",
+        "source_doc": "spec.pdf",
+        "source_quote": "minimum beam depth shall be 1.5 inches",
+        "source": "llm",
+    })
+    corpus = {"spec.pdf": "short header only"}
+    kept, dropped = sc.verify_quotes([c], corpus, require_quote=True, truncated_docs={"spec.pdf"})
+    self.assertEqual(len(kept), 1)
+    self.assertEqual(dropped, [])
+    kept2, dropped2 = sc.verify_quotes([c], corpus, require_quote=True, truncated_docs=set())
+    self.assertEqual(kept2, [])
+    self.assertEqual(len(dropped2), 1)
 
 
 if __name__ == "__main__":

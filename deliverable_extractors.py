@@ -288,6 +288,46 @@ _STEP_REF_LIST_TYPES = {
 }
 
 
+def _iter_step_statements(data_block: str) -> list[str]:
+  """Splits a STEP DATA block on `;`, ignoring `;` inside strings and `/* */` comments."""
+  stmts: list[str] = []
+  buf: list[str] = []
+  i, n = 0, len(data_block)
+  in_str = False
+  while i < n:
+    ch = data_block[i]
+    if in_str:
+      buf.append(ch)
+      if ch == "'":
+        if i + 1 < n and data_block[i + 1] == "'":
+          buf.append("'")
+          i += 2
+          continue
+        in_str = False
+      i += 1
+    elif ch == "'":
+      in_str = True
+      buf.append(ch)
+      i += 1
+    elif ch == "/" and i + 1 < n and data_block[i + 1] == "*":
+      end = data_block.find("*/", i + 2)
+      i = n if end == -1 else end + 2
+      buf.append(" ")
+    elif ch == ";":
+      s = "".join(buf).strip()
+      if s:
+        stmts.append(s)
+      buf.clear()
+      i += 1
+    else:
+      buf.append(ch)
+      i += 1
+  s = "".join(buf).strip()
+  if s:
+    stmts.append(s)
+  return stmts
+
+
 def _check_ifc_step_stdlib(path: str) -> list[str]:
   """Lightweight ISO-10303-21 STEP validator when ifcopenshell is absent."""
   errors: list[str] = []
@@ -307,10 +347,7 @@ def _check_ifc_step_stdlib(path: str) -> list[str]:
   entities: list[tuple[int, str, str]] = []
   has_project = False
   has_units = False
-  for stmt in data_block.split(";"):
-    s = stmt.strip()
-    if not s:
-      continue
+  for s in _iter_step_statements(data_block):
     m = _STEP_DEF_RE.match(s + ";")
     if not m:
       errors.append(f"IFC malformed STEP entity in {path}: {s[:80]!r}")

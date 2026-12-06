@@ -188,6 +188,30 @@ class IfcSanityTest(unittest.TestCase):
       errs2 = de._check_ifc_step_stdlib(p2)
       self.assertTrue(any("undefined #999" in e for e in errs2), errs2)
 
+  def test_comments_and_quoted_semicolons_ignored(self):
+    body = "\n".join([
+        "ISO-10303-21;",
+        "HEADER;",
+        "FILE_DESCRIPTION(('ViewDefinition [CoordinationView]'),'2;1');",
+        "FILE_NAME('m.ifc','2026-01-01',('a'),('b'),'','','');",
+        "FILE_SCHEMA(('IFC4'));",
+        "ENDSEC;",
+        "DATA;",
+        "/* header comment; #99=BAD(; */",
+        "#1=IFCPROJECT('id',#2,'Wall A; north face',$,$,$,$,$,#3);",
+        "#2=IFCOWNERHISTORY($,$,$,.ADDED.,$,$,$,0);",
+        "#3=IFCUNITASSIGNMENT((#4));",
+        "#4=IFCSIUNIT(*,.LENGTHUNIT.,$,.METRE.);",
+        "ENDSEC;",
+        "END-ISO-10303-21;",
+    ])
+    with tempfile.TemporaryDirectory() as tmp:
+      p = os.path.join(tmp, "ok.ifc")
+      with open(p, "w") as fh:
+        fh.write(body)
+      errs = de._check_ifc_step_stdlib(p)
+      self.assertEqual(errs, [])
+
 
 if __name__ == "__main__":
   unittest.main()

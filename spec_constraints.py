@@ -56,6 +56,8 @@ if UREG is not None:
       "gpm = gallon / minute",
       "cfm = foot**3 / minute",
       "fps = foot / second",
+      "dB = 1 * dimensionless",
+      "dBA = 1 * dimensionless",
   ):
     try:
       UREG.define(_defn)
@@ -143,6 +145,8 @@ UNIT_ALIASES: dict[str, str] = {
     "day": "day",
     "yr": "year",
     "year": "year",
+    "db": "dB",
+    "dba": "dBA",
     "count": "dimensionless",
     "counts": "dimensionless",
     "each": "dimensionless",
@@ -546,7 +550,9 @@ def _line_constraints(
 
 
 def parse_constraints_from_text(
-    text: str, source_doc: str = "task_instruction"
+    text: str,
+    source_doc: str = "task_instruction",
+    source: str = "deterministic",
 ) -> list[Constraint]:
   """Deterministically extracts explicit numeric constraints from spec text.
 
@@ -558,6 +564,10 @@ def parse_constraints_from_text(
   seen: set[tuple[str, str, float, str]] = set()
   for line_no, line in enumerate((text or "").splitlines(), start=1):
     for constraint in _line_constraints(line, line_no, source_doc):
+      if source != "deterministic":
+        constraint = Constraint(
+            **{**asdict(constraint), "source": source}
+        )
       key = (
           constraint.applies_to,
           constraint.operator,
@@ -586,8 +596,9 @@ _JSON_UNIT_SUFFIXES: dict[str, str] = {
     "mpa": "MPa",
     "psf": "psf",
     "kw": "kW",
-    "mw": "MW",
     "kva": "kVA",
+    "db": "dB",
+    "dba": "dBA",
     "pct": "percent",
     "percent": "percent",
     "s": "s",
@@ -597,6 +608,12 @@ _JSON_UNIT_SUFFIXES: dict[str, str] = {
     "h": "hour",
 }
 _JSON_SKIP_PATHS = {"output_schema", "schema", "example", "examples", "sample"}
+_JSON_CONFIG_WORDS = {
+    "iterations", "iteration", "iter", "runtime", "timeout", "retries", "retry",
+    "samples", "sample", "epochs", "epoch", "batch", "workers", "worker",
+    "threads", "thread", "steps", "step", "seed", "turns", "turn", "budget",
+    "tokens", "token", "items", "item",
+}
 
 
 def _json_key_constraint(key: str) -> tuple[str, str, str] | None:
@@ -611,12 +628,14 @@ def _json_key_constraint(key: str) -> tuple[str, str, str] | None:
     core = parts[:-1]
   else:
     core = parts
-  if not core:
+  if not core or any(w in _JSON_CONFIG_WORDS for w in core):
+    return None
+  if core == ["cap"]:
     return None
   op = ""
-  if core[0] in ("min", "minimum"):
+  if any(w in core for w in ("lower", "floor")) or core[0] in ("min", "minimum"):
     op = ">="
-  elif core[0] in ("max", "maximum"):
+  elif any(w in core for w in ("upper", "ceiling")) or core[0] in ("max", "maximum"):
     op = "<="
   elif core[-1] in ("min", "minimum", "setback", "buffer", "clearance", "separation"):
     op = ">="
@@ -627,14 +646,20 @@ def _json_key_constraint(key: str) -> tuple[str, str, str] | None:
   if not op:
     return None
   # Require a known unit suffix unless the key explicitly uses min/max/limit/cap.
-  if unit == "dimensionless" and core[0] not in ("min", "minimum", "max", "maximum") and core[-1] not in ("min", "max", "limit", "cap"):
+  if (
+      unit == "dimensionless"
+      and core[0] not in ("min", "minimum", "max", "maximum")
+      and core[-1] not in ("min", "max", "limit", "cap")
+  ):
     return None
   slug = "_".join(core)
   return op, unit, slug
 
 
 def parse_constraints_from_json(
-    raw_json: str, source_doc: str = "json_spec"
+    raw_json: str,
+    source_doc: str = "json_spec",
+    source: str = "deterministic",
 ) -> list[Constraint]:
   """Deterministically extracts numeric bound keys from structured JSON specs."""
   try:
@@ -665,7 +690,7 @@ def parse_constraints_from_json(
                   "operator": op,
                   "threshold": float(v),
                   "applies_to": slug,
-                  "source": "deterministic",
+                  "source": source,
               })
               key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
               if key not in seen:
@@ -685,16 +710,16 @@ def parse_constraints_from_json(
 
 
 def parse_workspace_corpus(corpus: dict[str, str]) -> list[Constraint]:
-  """Extracts deterministic constraints from `{filename: content}` input files."""
+  """Extracts advisory constraints (`source='corpus'`) from workspace files."""
   found: list[Constraint] = []
   seen: set[tuple[str, str, float, str]] = set()
   for name, text in (corpus or {}).items():
     if not text:
       continue
     items = (
-        parse_constraints_from_json(text, source_doc=name)
+        parse_constraints_from_json(text, source_doc=name, source="corpus")
         if name.lower().endswith(".json")
-        else parse_constraints_from_text(text, source_doc=name)
+        else parse_constraints_from_text(text, source_doc=name, source="corpus")
     )
     for c in items:
       key = (c.applies_to, c.operator, c.threshold, c.unit.lower())
@@ -992,14 +1017,19 @@ def write_template():
   template = {
       c["applies_to"]: {"value": None, "unit": c["unit"]}
       for c in CONSTRAINTS
+      if c.get("source") != "corpus"
   }
   with open(TEMPLATE_PATH, "w", encoding="utf-8") as fh:
     json.dump(template, fh, indent=2)
   return TEMPLATE_PATH
 
 
+_ADVISORY_WARNINGS = []
+
+
 def check_constraints():
   errors = []
+  _ADVISORY_WARNINGS.clear()
   coverage = {}
   if not CONSTRAINTS:
     return errors, coverage
@@ -1017,6 +1047,8 @@ def check_constraints():
       metrics_err = f"Invalid JSON in {METRICS_PATH}: {exc}"
 
   for c in CONSTRAINTS:
+    advisory = c.get("source") == "corpus"
+    sink = _ADVISORY_WARNINGS if advisory else errors
     clause = c["clause"]
     key = c["applies_to"]
     check_name = CLAUSE_CHECKS.get(
@@ -1031,44 +1063,48 @@ def check_constraints():
 
     if source_ref:
       if _dext is None:
-        errors.append(f"[{clause} -> {check_name}] deliverable_extractors unavailable for {source_ref}")
-        coverage[cov] = "ERROR"
+        sink.append(f"[{clause} -> {check_name}] deliverable_extractors unavailable for {source_ref}")
+        coverage[cov] = "ADVISORY_WARN" if advisory else "ERROR"
         continue
       try:
         raw_val, ext_unit = _dext.extract_from_source_ref(source_ref)
         if ext_unit:
           raw_unit = ext_unit
       except Exception as exc:
-        errors.append(f"[{clause} -> {check_name}] Failed extracting {source_ref}: {exc}")
-        coverage[cov] = "MISSING_METRIC"
+        sink.append(f"[{clause} -> {check_name}] Failed extracting {source_ref}: {exc}")
+        coverage[cov] = "ADVISORY_WARN" if advisory else "MISSING_METRIC"
         continue
     else:
       if metrics is None:
         if metrics_err:
-          errors.append(f"[{clause} -> {check_name}] {metrics_err}")
-        else:
+          sink.append(f"[{clause} -> {check_name}] {metrics_err}")
+        elif not advisory:
           template = write_template()
           errors.append(
               f"[{clause} -> {check_name}] Missing {METRICS_PATH} (and no source_ref). "
               f"Required keys are in {template}."
           )
-        coverage[cov] = "MISSING_METRIC"
+        else:
+          sink.append(
+              f"[{clause} -> {check_name}] Advisory constraint not reported in {METRICS_PATH}."
+          )
+        coverage[cov] = "ADVISORY_SKIP" if advisory else "MISSING_METRIC"
         continue
       entry = metrics.get(key)
       if not isinstance(entry, dict) or "value" not in entry:
-        errors.append(
+        sink.append(
             f"[{clause} -> {check_name}] Missing metric {key!r} in "
             f"{METRICS_PATH} (expected {c['operator']} {c['threshold']} "
             f"{c['unit']})"
         )
-        coverage[cov] = "MISSING_METRIC"
+        coverage[cov] = "ADVISORY_SKIP" if advisory else "MISSING_METRIC"
         continue
       if entry.get("value") is None:
-        errors.append(
+        sink.append(
             f"[{clause} -> {check_name}] Metric {key!r} is null; fill in the "
             f"computed value in {METRICS_PATH}"
         )
-        coverage[cov] = "MISSING_METRIC"
+        coverage[cov] = "ADVISORY_SKIP" if advisory else "MISSING_METRIC"
         continue
       raw_val = entry["value"]
       raw_unit = str(entry.get("unit") or c["unit"])
@@ -1081,28 +1117,29 @@ def check_constraints():
       )
       target_norm = float(c["normalized_value"])
       if not compare(c["operator"], actual_norm, target_norm):
-        errors.append(
+        sink.append(
             f"[{clause} -> {check_name}] {c['quantity']} ({key}): "
             f"{actual_norm:.6g} {c['normalized_unit']} fails "
             f"{c['operator']} {target_norm:.6g} {c['normalized_unit']} "
             f"(spec: {c['threshold']} {c['unit']})"
         )
-        coverage[cov] = "FAIL"
+        coverage[cov] = "ADVISORY_WARN" if advisory else "FAIL"
       else:
         coverage[cov] = "PASS"
     except Exception as exc:
-      errors.append(f"[{clause} -> {check_name}] Evaluation error: {exc}")
-      coverage[cov] = "ERROR"
+      sink.append(f"[{clause} -> {check_name}] Evaluation error: {exc}")
+      coverage[cov] = "ADVISORY_WARN" if advisory else "ERROR"
   return errors, coverage
 
 
 def check_warnings():
-  if _dext is None or not DELIVERABLES or not hasattr(_dext, "sanity_warnings"):
-    return []
-  try:
-    return list(_dext.sanity_warnings(DELIVERABLES))
-  except Exception:
-    return []
+  warns = list(_ADVISORY_WARNINGS)
+  if _dext is not None and DELIVERABLES and hasattr(_dext, "sanity_warnings"):
+    try:
+      warns.extend(_dext.sanity_warnings(DELIVERABLES))
+    except Exception:
+      pass
+  return warns
 
 
 def main():
@@ -1267,6 +1304,7 @@ def verify_quotes(
     constraints: list[Constraint],
     corpus: dict[str, str],
     require_quote: bool = False,
+    truncated_docs: set[str] | None = None,
 ) -> tuple[list[Constraint], list[str]]:
   """Keeps only constraints whose cited source text really says so.
 
@@ -1280,11 +1318,15 @@ def verify_quotes(
       the document named by `source_doc` when one matches, otherwise against
       every document.
     require_quote: Reject constraints that carry no quote at all.
+    truncated_docs: Document names whose text was truncated (or `"*"` if the
+      file list was capped). Quotes missing only because a document was
+      truncated or omitted are not rejected.
 
   Returns:
     `(kept, rejected)` where each rejected entry says why.
   """
   folded = {name: _fold_text(text) for name, text in (corpus or {}).items()}
+  trunc = truncated_docs or set()
   kept: list[Constraint] = []
   rejected: list[str] = []
   for c in constraints:
@@ -1308,6 +1350,9 @@ def verify_quotes(
     )
     haystacks = [folded[doc_key]] if doc_key else list(folded.values())
     if not any(quote in text for text in haystacks):
+      if (doc_key and doc_key in trunc) or (not doc_key and ("*" in trunc or not folded)):
+        kept.append(c)
+        continue
       rejected.append(f"{label}: quote not found in source text")
       continue
     tol = 1e-9 * abs(c.threshold) + 1e-12
