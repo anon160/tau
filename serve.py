@@ -1185,7 +1185,18 @@ for p in paths:
         raise ValueError("invalid SQLite header")
     elif ext == ".py":
       with open(p, "r", encoding="utf-8") as fh:
-        compile(fh.read(), p, "exec")
+        _src = fh.read()
+      compile(_src, p, "exec")
+      if os.path.basename(p) == "solution.py" and ("OUT_PATH" in _src or "sys.argv" in _src):
+        import subprocess as _sp, sys as _sys
+        _out_ifc = "/tmp/_precheck_solution_out.ifc"
+        if os.path.exists(_out_ifc):
+          os.remove(_out_ifc)
+        _r = _sp.run([_sys.executable, p, _out_ifc], capture_output=True, text=True, timeout=45)
+        if _r.returncode != 0:
+          raise ValueError(f"execution failed (rc={{_r.returncode}}): {{(_r.stderr or _r.stdout)[-400:]}}")
+        if os.path.isfile(_out_ifc) and os.path.getsize(_out_ifc) > 0:
+          paths.append(_out_ifc)
     passed.append(f"OK: {{p}} ({{size}} bytes)")
   except Exception as exc:
     failed.append(f"INVALID FORMAT ({{p}}): {{exc}}")
@@ -1387,6 +1398,15 @@ PYEOF"""
       await self.session.log(
           "spec_constraints dropped: " + "; ".join(skipped[:10])
       )
+
+    if corpus and constraints:
+      constraints, q_rejected = spec_constraints.verify_quotes(
+          constraints, corpus, require_quote=False
+      )
+      if q_rejected:
+        await self.session.log(
+            "spec_constraints quote rejected: " + "; ".join(q_rejected[:10])
+        )
 
     if SPEC_LOCK_BASELINE:
       if not self.baseline_captured:
@@ -1885,34 +1905,38 @@ PYEOF"""
           "", summary
       )
       await self.session.log(f"precheck: {precheck_report[:800]}")
-      review = (
-          f"## Task\n{task}\n\n## The engineer's"
-          f" summary\n{summary}\n\n## Deterministic CI Gate\n"
-          f"{precheck_report}"
-      )
-      verify_msgs = [
-          {
-              "role": "system",
-              "content": VERIFIER.format(workdir=self.session.workdir, mcp=mcp),
-          },
-          {"role": "user", "content": review},
-      ]
-      _tok_before_verify = self.prompt_tokens
-      verdict = await self.run_loop(
-          verify_msgs, read_only, verify_margin, final=False
-      )
-      await self.session.log(
-          f"[TOKENS:VERIFY:{_fix_round}] prompt_tokens_after={self.prompt_tokens}"
-          f" delta={self.prompt_tokens - _tok_before_verify}"
-      )
-      await self.session.log(f"verifier: {verdict[:1000]}")
-      if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
-        if not precheck_failures:
-          break
+      if precheck_failures:
         verdict = (
             "Deterministic CI gate failed:\n"
             + "\n".join(f"- {f}" for f in precheck_failures)
         )
+        await self.session.log(
+            f"verifier: skipped (CI gate found {len(precheck_failures)} failure(s))"
+        )
+      else:
+        review = (
+            f"## Task\n{task}\n\n## The engineer's"
+            f" summary\n{summary}\n\n## Deterministic CI Gate\n"
+            f"{precheck_report}"
+        )
+        verify_msgs = [
+            {
+                "role": "system",
+                "content": VERIFIER.format(workdir=self.session.workdir, mcp=mcp),
+            },
+            {"role": "user", "content": review},
+        ]
+        _tok_before_verify = self.prompt_tokens
+        verdict = await self.run_loop(
+            verify_msgs, read_only, verify_margin, final=False
+        )
+        await self.session.log(
+            f"[TOKENS:VERIFY:{_fix_round}] prompt_tokens_after={self.prompt_tokens}"
+            f" delta={self.prompt_tokens - _tok_before_verify}"
+        )
+        await self.session.log(f"verifier: {verdict[:1000]}")
+        if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
+          break
       fix_margin = (
           min(FINISH_MARGIN_SEC, max(total, 0) / 4)
           if total is not None
