@@ -151,6 +151,94 @@ class PromptTest(unittest.TestCase):
       self.assertIn(needle, text)
     self.assertNotIn("{", text.replace('{"direction"', "").split("```")[0]
                      .replace("<number>}", ""), "unfilled placeholder")
+    hint = opt.MODEL_SOLVE_HINT.format(model_path="/tmp/design_model.py")
+    self.assertIn("/tmp/design_model.py", hint)
+    apply = opt.MODEL_SOLVE_APPLY_PROMPT.format(
+        model_path="/tmp/design_model.py",
+        evals=100,
+        feasible_evals=80,
+        baseline_obj=800.0,
+        best_obj=410.0,
+        best_x_json='{"t": 4.1}',
+        metrics_path="/m.json",
+        verify_path="/v.py",
+        report_path="/r.json",
+    )
+    self.assertIn("410", apply)
+
+
+class ParametricModelSolveTest(unittest.TestCase):
+  def test_validate_model_spec(self):
+    ok, _ = opt.validate_model_spec({
+        "t": {"type": "float", "low": 1.0, "high": 5.0},
+        "n": {"type": "int", "low": 1, "high": 4},
+        "mat": {"type": "choice", "choices": ["A", "B"]},
+    })
+    self.assertTrue(ok)
+    self.assertFalse(opt.validate_model_spec({})[0])
+    self.assertFalse(
+        opt.validate_model_spec({"t": {"type": "float", "low": 5, "high": 1}})[0]
+    )
+
+  def test_sanity_checks_catch_baseline_mismatch_and_monotonicity(self):
+    variables = {
+        "thickness": {"type": "float", "low": 1.0, "high": 10.0, "baseline": 5.0}
+    }
+    def good_eval(x):
+      return {
+          "objective": 100.0 * x["thickness"],
+          "metrics": {"stress": {"value": 1000.0 / x["thickness"], "unit": "psi"}},
+      }
+    ok, errs = opt.run_model_sanity_checks(
+        variables,
+        good_eval,
+        direction="min",
+        expected_baseline=500.0,
+        monotonicity=[
+            {"var": "thickness", "relation": "non_decreasing", "target": "objective"},
+            {"var": "thickness", "relation": "non_increasing", "target": "stress"},
+        ],
+    )
+    self.assertTrue(ok, errs)
+
+    ok_bad_base, errs_base = opt.run_model_sanity_checks(
+        variables, good_eval, expected_baseline=999.0
+    )
+    self.assertFalse(ok_bad_base)
+    self.assertTrue(any("expected baseline" in e for e in errs_base))
+
+    ok_bad_mono, errs_mono = opt.run_model_sanity_checks(
+        variables,
+        good_eval,
+        monotonicity=[
+            {"var": "thickness", "relation": "non_increasing", "target": "objective"}
+        ],
+    )
+    self.assertFalse(ok_bad_mono)
+    self.assertTrue(any("monotonicity violated" in e for e in errs_mono))
+
+  def test_optimize_parametric_model_respects_feasibility_oracle(self):
+    variables = {
+        "thickness": {"type": "float", "low": 1.0, "high": 10.0, "baseline": 8.0},
+        "grade": {"type": "choice", "choices": ["std", "high"], "baseline": "std"},
+    }
+    def eval_fn(x):
+      mult = 1.0 if x["grade"] == "std" else 1.2
+      strength = 1000.0 * x["thickness"] * mult
+      cost = 100.0 * x["thickness"] * (1.0 if x["grade"] == "std" else 1.5)
+      return {"objective": cost, "metrics": {"strength": strength}}
+
+    res = opt.optimize_parametric_model(
+        variables,
+        eval_fn,
+        direction="min",
+        feasibility_fn=lambda r: r["metrics"]["strength"] >= 4000.0,
+        max_evals=400,
+    )
+    self.assertTrue(res["improved"])
+    self.assertEqual(res["baseline_obj"], 800.0)
+    self.assertGreaterEqual(res["best_metrics"]["strength"], 4000.0)
+    self.assertLess(res["best_obj"], 430.0)
 
 
 if __name__ == "__main__":

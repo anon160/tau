@@ -60,6 +60,11 @@ OPT_MAX_TURNS = int(os.environ.get("OPT_MAX_TURNS", "60"))
 OBJECTIVE_REPORT_PATH = os.environ.get(
     "OBJECTIVE_REPORT_PATH", "/tmp/objective.json"
 )
+PARAM_MODEL_PATH = os.environ.get("PARAM_MODEL_PATH", "/tmp/design_model.py")
+MODEL_SOLVE_RESULT_PATH = os.environ.get(
+    "MODEL_SOLVE_RESULT_PATH", "/tmp/model_solve_result.json"
+)
+MODEL_SOLVE_MAX_EVALS = int(os.environ.get("MODEL_SOLVE_MAX_EVALS", "1000"))
 OPT_SNAPSHOT_DIR = os.environ.get("OPT_SNAPSHOT_DIR", "/tmp/opt_snapshot")
 VERIFY_METRICS_DEFAULT = "/tmp/deliverable_metrics.json"
 
@@ -1688,6 +1693,46 @@ PYEOF"""
       reason += " (restore FAILED; files may be in the optimized state)"
     return pre_summary, False, reason
 
+  async def run_parametric_model_solve(
+      self,
+      expected_baseline: float | None = None,
+      direction: str = "min",
+  ) -> dict[str, Any] | None:
+    """Runs the pure-Python optimizer over PARAM_MODEL_PATH when present."""
+    try:
+      exists = await self.session.exec(
+          f"test -f {shlex.quote(PARAM_MODEL_PATH)}", 10
+      )
+    except Exception:
+      return None
+    if exists.get("exit_code") != 0:
+      return None
+    script = optimization.build_model_solve_runner_script(
+        PARAM_MODEL_PATH,
+        VERIFY_SPEC_PATH,
+        MODEL_SOLVE_RESULT_PATH,
+        expected_baseline=expected_baseline,
+        max_evals=MODEL_SOLVE_MAX_EVALS,
+        direction=direction,
+    )
+    try:
+      res = await self.session.exec(f"python3 -c {shlex.quote(script)}", 30)
+    except Exception as exc:
+      await self.session.log(f"parametric model solve failed: {exc}")
+      return None
+    if res.get("exit_code") != 0:
+      out = (res.get("output") or "").strip()[:300]
+      await self.session.log(
+          f"parametric model solve exited {res.get('exit_code')}: {out}"
+      )
+      return None
+    try:
+      lines = (res.get("output") or "").strip().splitlines()
+      return json.loads(lines[-1]) if lines else None
+    except Exception as exc:
+      await self.session.log(f"parametric model solve parse failed: {exc}")
+      return None
+
   async def optimization_round(
       self,
       task: str,
@@ -1745,7 +1790,8 @@ PYEOF"""
       return summary
     try:
       await self.session.exec(
-          f"rm -f {shlex.quote(OBJECTIVE_REPORT_PATH)}", 15
+          f"rm -f {shlex.quote(OBJECTIVE_REPORT_PATH)} {shlex.quote(MODEL_SOLVE_RESULT_PATH)}",
+          15,
       )
     except Exception:
       pass
@@ -1759,7 +1805,7 @@ PYEOF"""
             metrics_path=metrics_path,
             verify_path=VERIFY_SPEC_PATH,
             report_path=OBJECTIVE_REPORT_PATH,
-        ),
+        ) + optimization.MODEL_SOLVE_HINT.format(model_path=PARAM_MODEL_PATH),
     })
     new_summary = (
         await self.run_loop(
@@ -1771,6 +1817,57 @@ PYEOF"""
         )
         or summary
     )
+    current_report = await self.read_objective_report()
+    solve_res = await self.run_parametric_model_solve(
+        expected_baseline=(
+            current_report["before"] if current_report else None
+        ),
+        direction=(
+            current_report["direction"] if current_report else "min"
+        ),
+    )
+    if solve_res is not None:
+      if not solve_res.get("sanity_ok"):
+        await self.session.log(
+            f"parametric model sanity checks failed: {solve_res.get('sanity_errors')}"
+        )
+      elif solve_res.get("improved") and solve_res.get("best_x") is not None:
+        solve_dir = solve_res.get("direction", "min")
+        should_apply = current_report is None or optimization.objective_improved({
+            "direction": solve_dir,
+            "before": current_report["after"],
+            "after": solve_res["best_obj"],
+        })
+        if should_apply:
+          await self.session.log(
+              f"parametric model solve improved objective: "
+              f"{solve_res['baseline_obj']:g} -> {solve_res['best_obj']:g} "
+              f"({solve_res['feasible_evals']}/{solve_res['evals']} feasible)"
+          )
+          work_msgs.append({
+              "role": "user",
+              "content": optimization.MODEL_SOLVE_APPLY_PROMPT.format(
+                  model_path=PARAM_MODEL_PATH,
+                  evals=solve_res["evals"],
+                  feasible_evals=solve_res["feasible_evals"],
+                  baseline_obj=solve_res["baseline_obj"],
+                  best_obj=solve_res["best_obj"],
+                  best_x_json=json.dumps(solve_res["best_x"]),
+                  metrics_path=metrics_path,
+                  verify_path=VERIFY_SPEC_PATH,
+                  report_path=OBJECTIVE_REPORT_PATH,
+              ),
+          })
+          new_summary = (
+              await self.run_loop(
+                  work_msgs,
+                  self.tools,
+                  reserve_sec,
+                  final=True,
+                  max_turns=min(10, OPT_MAX_TURNS),
+              )
+              or new_summary
+          )
     kept_summary, kept, reason = await self.finish_optimization(
         snapped, summary, new_summary
     )

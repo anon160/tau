@@ -53,6 +53,8 @@ class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
     serve.SPEC_CONSTRAINTS_PATH = self.spec_path
     serve.VERIFY_SPEC_PATH = p("verify_spec.py")
     serve.OBJECTIVE_REPORT_PATH = self.report_path
+    serve.PARAM_MODEL_PATH = p("design_model.py")
+    serve.MODEL_SOLVE_RESULT_PATH = p("model_solve_result.json")
     serve.OPT_SNAPSHOT_DIR = self.snap_dir
     os.environ["VERIFY_METRICS_PATH"] = self.metrics_path
     os.environ["VERIFY_METRICS_TEMPLATE"] = p("template.json")
@@ -181,6 +183,46 @@ class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
         snapped, self.summary("pre"), self.summary("post")
     )
     self.assertFalse(kept)
+
+  async def test_parametric_model_solve_uses_frozen_gate_and_sanity_checks(self):
+    self.write(self.spec_path, PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("Minimise cost.", "plan")
+    model_path = os.path.join(self.workdir, "design_model.py")
+    old_model = serve.PARAM_MODEL_PATH
+    old_res = serve.MODEL_SOLVE_RESULT_PATH
+    serve.PARAM_MODEL_PATH = model_path
+    serve.MODEL_SOLVE_RESULT_PATH = os.path.join(self.workdir, "solve_res.json")
+    self.addCleanup(setattr, serve, "PARAM_MODEL_PATH", old_model)
+    self.addCleanup(setattr, serve, "MODEL_SOLVE_RESULT_PATH", old_res)
+    self.write(
+        model_path,
+        "\n".join([
+            "VARIABLES = {'thickness': {'type': 'float', 'low': 1.0, 'high': 10.0, 'baseline': 8.0}}",
+            "DIRECTION = 'min'",
+            "MONOTONICITY = [{'var': 'thickness', 'relation': 'non_decreasing', 'target': 'objective'}]",
+            "def evaluate(x):",
+            "  t = x['thickness']",
+            "  return {",
+            "      'objective': 100.0 * t,",
+            "      'metrics': {'compressive_strength': {'value': 1000.0 * t, 'unit': 'psi'}},",
+            "  }",
+        ]),
+    )
+    res = await self.agent.run_parametric_model_solve(
+        expected_baseline=800.0, direction="min"
+    )
+    self.assertIsNotNone(res)
+    self.assertTrue(res["sanity_ok"], res.get("sanity_errors"))
+    self.assertTrue(res["improved"])
+    self.assertGreaterEqual(res["best_x"]["thickness"], 4.0)
+    self.assertLess(res["best_obj"], 430.0)
+
+    bad = await self.agent.run_parametric_model_solve(
+        expected_baseline=999.0, direction="min"
+    )
+    self.assertIsNotNone(bad)
+    self.assertFalse(bad["sanity_ok"])
+    self.assertTrue(any("expected baseline" in e for e in bad["sanity_errors"]))
     self.assertEqual(self.read(self.design), "design v1")
 
   async def run_round(self, worker):
@@ -274,6 +316,46 @@ class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
         snapped, self.summary("pre"), self.summary("post")
     )
     self.assertFalse(kept)
+
+  async def test_parametric_model_solve_uses_frozen_gate_and_sanity_checks(self):
+    self.write(self.spec_path, PLANNER_JSON)
+    await self.agent.build_and_freeze_spec_suite("Minimise cost.", "plan")
+    model_path = os.path.join(self.workdir, "design_model.py")
+    old_model = serve.PARAM_MODEL_PATH
+    old_res = serve.MODEL_SOLVE_RESULT_PATH
+    serve.PARAM_MODEL_PATH = model_path
+    serve.MODEL_SOLVE_RESULT_PATH = os.path.join(self.workdir, "solve_res.json")
+    self.addCleanup(setattr, serve, "PARAM_MODEL_PATH", old_model)
+    self.addCleanup(setattr, serve, "MODEL_SOLVE_RESULT_PATH", old_res)
+    self.write(
+        model_path,
+        "\n".join([
+            "VARIABLES = {'thickness': {'type': 'float', 'low': 1.0, 'high': 10.0, 'baseline': 8.0}}",
+            "DIRECTION = 'min'",
+            "MONOTONICITY = [{'var': 'thickness', 'relation': 'non_decreasing', 'target': 'objective'}]",
+            "def evaluate(x):",
+            "  t = x['thickness']",
+            "  return {",
+            "      'objective': 100.0 * t,",
+            "      'metrics': {'compressive_strength': {'value': 1000.0 * t, 'unit': 'psi'}},",
+            "  }",
+        ]),
+    )
+    res = await self.agent.run_parametric_model_solve(
+        expected_baseline=800.0, direction="min"
+    )
+    self.assertIsNotNone(res)
+    self.assertTrue(res["sanity_ok"], res.get("sanity_errors"))
+    self.assertTrue(res["improved"])
+    self.assertGreaterEqual(res["best_x"]["thickness"], 4.0)
+    self.assertLess(res["best_obj"], 430.0)
+
+    bad = await self.agent.run_parametric_model_solve(
+        expected_baseline=999.0, direction="min"
+    )
+    self.assertIsNotNone(bad)
+    self.assertFalse(bad["sanity_ok"])
+    self.assertTrue(any("expected baseline" in e for e in bad["sanity_errors"]))
 
 
 class OptimizationRoundGatingTest(unittest.IsolatedAsyncioTestCase):
