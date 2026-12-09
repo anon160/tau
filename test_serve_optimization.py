@@ -290,6 +290,38 @@ class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
     self.assertTrue(out.startswith("pre"))
     self.assertEqual(self.read(self.design), "design v1")
 
+  async def test_round_nudges_for_parametric_model_when_unimproved(self):
+    turn = 0
+
+    async def worker():
+      nonlocal turn
+      turn += 1
+      if turn == 1:
+        self.write_report(before=800, after=800)
+        return self.summary("no-change")
+      if turn == 2:
+        self.write(
+            serve.PARAM_MODEL_PATH,
+            "\n".join([
+                "VARIABLES = {'thickness': {'type': 'float', 'low': 1.0, 'high': 10.0, 'baseline': 8.0}}",
+                "DIRECTION = 'min'",
+                "def evaluate(x):",
+                "  t = x['thickness']",
+                "  return {'objective': 100.0 * t, 'metrics': {'compressive_strength': {'value': 1000.0 * t, 'unit': 'psi'}}}",
+            ]),
+        )
+        return self.summary("modeled")
+      self.write(self.design, "design v2 optimized")
+      self.write_metrics(4200)
+      self.write_report(before=800, after=420)
+      return self.summary("optimized")
+
+    out, _, calls = await self.run_round(worker)
+    self.assertTrue(out.startswith("optimized"))
+    self.assertEqual(len(calls), 3)
+    self.assertEqual(self.read(self.design), "design v2 optimized")
+    self.assertTrue(any("KEPT" in m for m in self.session.logs))
+
   async def test_round_skipped_while_deliverables_are_noncompliant(self):
     async def worker():
       raise AssertionError("worker must not run")

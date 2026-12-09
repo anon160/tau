@@ -207,7 +207,8 @@ Improve the design toward that objective without giving up any requirement:
 2. Estimate a bound on what any compliant design could reach (for example, optimise each element on its own while \
 ignoring the constraints that couple them). The gap to that bound tells you how much is left to gain; stop when it is \
 small.
-3. Change the design in small steps (cheaper compliant options, shorter routes, lighter or fewer members, ...). Use \
+3. Parameterize the design variables (dimensions, routes, member sizes, catalog choices) so the pure-Python \
+optimizer can search feasible combinations, or adjust the design systematically. Use \
 only options the project documents allow, and keep every governing code limit, safety margin, addendum and explicit \
 task requirement intact. Never relax a constraint and never edit `{constraints_path}`.
 4. After each change, regenerate every affected deliverable and `{metrics_path}` from the same code, then run \
@@ -228,14 +229,19 @@ optimization."""
 
 MODEL_SOLVE_HINT = """
 
-Optional fast path (model-then-solve): if your design can be parameterized, write `{model_path}` defining:
+PREFERRED WORKFLOW (model-then-solve): Instead of guessing a single hand-edited design, write `{model_path}` defining:
 - `VARIABLES`: dict of `{{"name": {{"type": "float"|"int", "low": a, "high": b, "baseline": v0}}}}` or \
 `{{"type": "choice", "choices": [...], "baseline": v0}}`
 - `DIRECTION`: `"min"` or `"max"`
 - `evaluate(x)`: returns `{{"objective": <float>, "metrics": <deliverable_metrics dict>}}` (and optional `"feasible": bool`)
 - Optional `MONOTONICITY`: list of `{{"var": "<name>", "relation": "non_decreasing"|"non_increasing", "target": "objective"}}`
-The harness will run a pure-Python search over `evaluate(x)` against the frozen gate, sanity-check `evaluate(baseline)` \
-and monotonicity, and let you materialize the winning `best_x` into the final deliverables."""
+The harness will automatically run a pure-Python search over `evaluate(x)` against the frozen gate, sanity-check `evaluate(baseline)` \
+and monotonicity, and return the winning `best_x` for you to materialize into the final deliverables."""
+
+MODEL_SOLVE_NUDGE_PROMPT = """The objective has not improved yet and `{model_path}` was not written. \
+Write `{model_path}` defining `VARIABLES`, `DIRECTION` (`"min"` or `"max"`), `evaluate(x)` returning \
+`{{"objective": <float>, "metrics": <deliverable_metrics dict>}}`, and optional `MONOTONICITY` checks so the \
+harness can run a pure-Python search against `{verify_path}`."""
 
 MODEL_SOLVE_APPLY_PROMPT = """The harness ran a pure-Python search over `{model_path}` ({evals} evaluations, {feasible_evals} feasible) \
 and found a feasible design improving the objective from {baseline_obj:g} to {best_obj:g}:

@@ -1826,6 +1826,39 @@ PYEOF"""
             current_report["direction"] if current_report else "min"
         ),
     )
+    if solve_res is None and (
+        current_report is None
+        or not optimization.objective_improved(current_report)
+    ):
+      await self.session.log(
+          "optimization round: nudging worker to write parametric model"
+      )
+      work_msgs.append({
+          "role": "user",
+          "content": optimization.MODEL_SOLVE_NUDGE_PROMPT.format(
+              model_path=PARAM_MODEL_PATH,
+              verify_path=VERIFY_SPEC_PATH,
+          ),
+      })
+      new_summary = (
+          await self.run_loop(
+              work_msgs,
+              self.tools,
+              reserve_sec,
+              final=True,
+              max_turns=min(10, OPT_MAX_TURNS),
+          )
+          or new_summary
+      )
+      current_report = await self.read_objective_report()
+      solve_res = await self.run_parametric_model_solve(
+          expected_baseline=(
+              current_report["before"] if current_report else None
+          ),
+          direction=(
+              current_report["direction"] if current_report else "min"
+          ),
+      )
     if solve_res is not None:
       if not solve_res.get("sanity_ok"):
         await self.session.log(
