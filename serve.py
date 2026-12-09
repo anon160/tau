@@ -1167,8 +1167,8 @@ for p in paths:
         raise ValueError("missing ISO-10303-21 STEP header")
       if ifcopenshell is not None:
         model = ifcopenshell.open(p)
-        if len(model) == 0:
-          raise ValueError("empty IFC model")
+        if not model.by_type("IfcRoot"):
+          raise ValueError("empty IFC model (no IfcRoot entities)")
     elif ext == ".dxf":
       if ezdxf is not None:
         ezdxf.readfile(p)
