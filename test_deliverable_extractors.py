@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import deliverable_extractors as de
 import spec_constraints as sc
@@ -211,6 +212,120 @@ class IfcSanityTest(unittest.TestCase):
         fh.write(body)
       errs = de._check_ifc_step_stdlib(p)
       self.assertEqual(errs, [])
+
+
+class IfcExpressValidationTest(unittest.TestCase):
+  @staticmethod
+  def _fake_validate(statements, seen=None):
+    class FakeValidate:
+
+      @staticmethod
+      def json_logger():
+        return type("Logger", (), {"statements": statements})()
+
+      @staticmethod
+      def validate(model, logger, express_rules=False):
+        if seen is not None:
+          seen.append(express_rules)
+
+    return FakeValidate
+
+  def test_express_violations_are_summarized(self):
+    seen = []
+    fake = self._fake_validate(
+        [
+            {"level": "error", "message": "rule one violated"},
+            {"level": "error", "message": "rule two violated"},
+            {"level": "warning", "message": "minor"},
+        ],
+        seen,
+    )
+    with mock.patch.object(de, "_opt_module", return_value=fake):
+      errors = de._ifc_express_errors(object(), "/tmp/model.ifc")
+    self.assertEqual(seen, [True])
+    self.assertEqual(len(errors), 1)
+    self.assertIn("2 EXPRESS violation(s)", errors[0])
+    self.assertIn("rule one violated", errors[0])
+    self.assertIn("(and 1 more)", errors[0])
+
+  def test_clean_model_reports_nothing(self):
+    fake = self._fake_validate([{"level": "warning", "message": "minor"}])
+    with mock.patch.object(de, "_opt_module", return_value=fake):
+      self.assertEqual(de._ifc_express_errors(object(), "m.ifc"), [])
+
+  def test_missing_validator_is_not_a_failure(self):
+    with mock.patch.object(de, "_opt_module", return_value=None):
+      self.assertEqual(de._ifc_express_errors(object(), "m.ifc"), [])
+
+  def test_crashing_validator_is_not_a_failure(self):
+    class FakeValidate:
+
+      @staticmethod
+      def json_logger():
+        return type("Logger", (), {"statements": []})()
+
+      @staticmethod
+      def validate(model, logger, express_rules=False):
+        raise RuntimeError("unsupported schema")
+
+    with mock.patch.object(de, "_opt_module", return_value=FakeValidate):
+      self.assertEqual(de._ifc_express_errors(object(), "m.ifc"), [])
+
+  def test_old_validate_signature_is_supported(self):
+    seen = []
+
+    class FakeValidate:
+
+      @staticmethod
+      def json_logger():
+        return type(
+            "Logger", (), {"statements": [{"level": "error", "message": "bad"}]}
+        )()
+
+      @staticmethod
+      def validate(model, logger):
+        seen.append("two-arg")
+
+    with mock.patch.object(de, "_opt_module", return_value=FakeValidate):
+      errors = de._ifc_express_errors(object(), "m.ifc")
+    self.assertEqual(seen, ["two-arg"])
+    self.assertIn("1 EXPRESS violation", errors[0])
+
+  def test_large_model_skips_express_validation(self):
+    calls = []
+
+    class FakeModel:
+
+      def by_type(self, name):
+        return [object()]
+
+    class FakeIfc:
+
+      @staticmethod
+      def open(path):
+        return FakeModel()
+
+    def fake_import(name):
+      return FakeIfc if name == "ifcopenshell" else None
+
+    def fake_express(model, path):
+      calls.append(path)
+      return []
+
+    with tempfile.TemporaryDirectory() as tmp:
+      big = os.path.join(tmp, "big.ifc")
+      with open(big, "wb") as fh:
+        fh.truncate(de.IFC_EXPRESS_MAX_BYTES + 1)
+      small = os.path.join(tmp, "small.ifc")
+      with open(small, "wb") as fh:
+        fh.write(b"ISO-10303-21;\nEND-ISO-10303-21;\n")
+      with mock.patch.object(de, "_opt_import", side_effect=fake_import):
+        with mock.patch.object(
+            de, "_ifc_express_errors", side_effect=fake_express
+        ):
+          self.assertEqual(de.sanity_check_deliverables([big]), [])
+          de.sanity_check_deliverables([small])
+    self.assertEqual(calls, [small])
 
 
 if __name__ == "__main__":

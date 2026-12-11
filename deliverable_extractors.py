@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import csv
+import importlib
 import json
 import os
 import re
@@ -28,10 +29,24 @@ from typing import Any
 XLSX_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|NaN)\b")
 
+# EXPRESS-rule validation is ~40x slower than parsing: a 200 KiB model takes
+# several seconds, and the whole precheck must finish within its 45 s budget.
+# Larger files keep the cheaper header/entity checks instead of risking a
+# timeout that would abort every deliverable check.
+IFC_EXPRESS_MAX_BYTES = 1024 * 1024
+
 
 def _opt_import(name: str) -> Any:
   try:
     return __import__(name)
+  except Exception:
+    return None
+
+
+def _opt_module(name: str) -> Any:
+  """Imports a dotted submodule (unlike `__import__`, which returns the root)."""
+  try:
+    return importlib.import_module(name)
   except Exception:
     return None
 
@@ -390,6 +405,56 @@ def _check_ifc_step_stdlib(path: str) -> list[str]:
   return errors
 
 
+def _ifc_express_errors(model: Any, path: str) -> list[str]:
+  """Runs IFC schema/EXPRESS validation and reports the first violations.
+
+  The grader rejects a model with `ERR_VALIDATE` when `ifcopenshell.validate`
+  finds EXPRESS-rule violations, which the cheaper attribute checks miss. This
+  mirrors that call so the worker sees the same failure.
+
+  Args:
+    model: An open `ifcopenshell.file`.
+    path: File name used in the message.
+
+  Returns:
+    One summary string when violations exist, otherwise an empty list. When
+    the installed `ifcopenshell.validate` API is unavailable or fails, returns
+    an empty list: a validator we cannot run must not fail a deliverable.
+  """
+  validate = _opt_module("ifcopenshell.validate")
+  if validate is None:
+    return []
+  try:
+    logger = validate.json_logger()
+  except Exception:
+    return []
+  try:
+    validate.validate(model, logger, express_rules=True)
+  except TypeError:
+    try:
+      validate.validate(model, logger)
+    except Exception:
+      return []
+  except Exception:
+    return []
+  statements = getattr(logger, "statements", None) or []
+  errors = [
+      s for s in statements
+      if isinstance(s, dict) and str(s.get("level", "")).lower() == "error"
+  ]
+  if not errors:
+    return []
+  first = " ".join(
+      str(errors[0].get("message") or errors[0].get("msg") or "").split()
+  )
+  more = len(errors) - 1
+  suffix = f" (and {more} more)" if more > 0 else ""
+  return [
+      f"INVALID IFC SCHEMA: {len(errors)} EXPRESS violation(s) in {path}; "
+      f"first: {first[:300]}{suffix}"
+  ]
+
+
 def sanity_check_deliverables(paths: list[str]) -> list[str]:
   """Runs deterministic content sanity checks on `.xlsx`, `.pdf`, and `.ifc` deliverables."""
   errors: list[str] = []
@@ -424,6 +489,8 @@ def sanity_check_deliverables(paths: list[str]) -> list[str]:
           model = ifcopenshell.open(path)
           if not model.by_type("IfcUnitAssignment"):
             errors.append(f"IFC missing IfcUnitAssignment: {path}")
+          elif os.path.getsize(path) <= IFC_EXPRESS_MAX_BYTES:
+            errors.extend(_ifc_express_errors(model, path))
         except Exception as exc:
           errors.append(f"IFC failed to parse ({exc}): {path}")
       else:
