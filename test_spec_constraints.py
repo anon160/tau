@@ -533,6 +533,15 @@ class QuoteVerificationTest(unittest.TestCase):
     self.assertEqual(kept, [])
     self.assertIn("quote not found", rejected[0])
 
+  def test_quote_from_an_uncollected_source_is_kept(self):
+    c = make_constraint(
+        source_doc="A-101.png",
+        source_quote="minimum 2 in clearance above the tray",
+    )
+    kept, rejected = sc.verify_quotes([c], self.CORPUS)
+    self.assertEqual(kept, [c])
+    self.assertEqual(rejected, [])
+
   def test_quote_whose_number_disagrees_with_threshold_is_rejected(self):
     c = make_constraint(
         threshold=3000,

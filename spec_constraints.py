@@ -1310,13 +1310,16 @@ def verify_quotes(
 
   An extractor (typically a model) proposes constraints with a verbatim
   `source_quote`. A hallucinated limit fails here because its quote is not in
-  the document, or the quote does not contain the threshold it claims.
+  the document, or the quote does not contain the threshold it claims. A quote
+  whose named source document was not extracted (drawings, binary formats, or
+  corpus-cap omissions) is kept unverified: rejecting it would discard real
+  constraints read from an image.
 
   Args:
     constraints: Candidate constraints.
     corpus: Document name -> extracted text. A constraint is checked against
       the document named by `source_doc` when one matches, otherwise against
-      every document.
+      every document when `source_doc` is empty.
     require_quote: Reject constraints that carry no quote at all.
     truncated_docs: Document names whose text was truncated (or `"*"` if the
       file list was capped). Quotes missing only because a document was
@@ -1348,9 +1351,21 @@ def verify_quotes(
         ),
         None,
     )
-    haystacks = [folded[doc_key]] if doc_key else list(folded.values())
+    if doc_key is not None:
+      haystacks = [folded[doc_key]]
+    elif c.source_doc:
+      # The cited document was not turned into text (for example a PNG drawing,
+      # an IFC file, or a file dropped by the corpus cap). Rejecting an
+      # unverifiable quote here would discard real constraints read from a
+      # drawing, so keep it and leave the threshold check unproven.
+      kept.append(c)
+      continue
+    else:
+      haystacks = list(folded.values())
     if not any(quote in text for text in haystacks):
-      if (doc_key and doc_key in trunc) or (not doc_key and ("*" in trunc or not folded)):
+      if (doc_key and doc_key in trunc) or (
+          doc_key is None and ("*" in trunc or not folded)
+      ):
         kept.append(c)
         continue
       rejected.append(f"{label}: quote not found in source text")

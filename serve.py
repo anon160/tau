@@ -178,7 +178,7 @@ for PNG/JPG engineering drawings instead of decoding pixels in Python (to zoom i
 `python3 /tmp/ple_extract.py --crop <img.png> x1 y1 x2 y2 /tmp/crop.png` or `--tiles <img.png> /tmp/tiles --grid 2 2`, \
 then call `view_image` on the crops).
 - Before or alongside building deliverables, write `/tmp/spec_constraints.json` as a JSON object: \
-`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>", "source_ref": "<optional URI>"}}]}}` \
+`{{"deliverables": ["<exact_path>", ...], "constraints": [{{"source_doc": "...", "clause": "...", "quantity": "...", "unit": "...", "operator": "<=|>=|<|>|==|!=", "threshold": 0.0, "applies_to": "<metric_key>", "source_quote": "<optional verbatim sentence>", "source_ref": "<optional URI>"}}]}}` \
 encoding every checkable numeric spec constraint, unit, threshold, and ratio from the governing documents. Where a \
 value can be read directly from a deliverable, set `source_ref` (`xlsx://file#Sheet!A1`, `csv://file?row=...&col=...`, \
 `json://file#a.b`, `pdf://file?regex=...`, `docx://file?regex=...`, `ifc://file?type=IfcSlab&prop=...`) so \
@@ -1664,13 +1664,30 @@ PYEOF"""
       return None
     return optimization.parse_objective_report(res.get("output") or "")
 
+  async def read_metrics_file(self, path: str) -> dict[str, Any] | None:
+    """Reads one JSON metrics object, or None when it is absent or invalid."""
+    try:
+      res = await self.session.exec(
+          f"cat {shlex.quote(path)} 2>/dev/null || true", 15
+      )
+    except Exception as exc:
+      await self.session.log(f"metrics read failed for {path}: {exc}")
+      return None
+    try:
+      data = json.loads((res.get("output") or "").strip())
+    except Exception:
+      return None
+    return data if isinstance(data, dict) else None
+
   async def finish_optimization(
       self, snapped: list[str], pre_summary: str, post_summary: str
   ) -> tuple[str, bool, str]:
     """Keeps the optimized design or restores the pre-optimization snapshot.
 
     The design is kept only when the deterministic gate still passes and the
-    worker's report shows the objective improved.
+    worker's report shows the objective improved. When the report names a
+    `metric`, its values are re-read from the pre-optimization snapshot and the
+    final metrics file instead of trusting the worker's numbers.
 
     Args:
       snapped: Paths returned by `snapshot_deliverables`.
@@ -1686,6 +1703,22 @@ PYEOF"""
     )
     report = await self.read_objective_report()
     keep, reason = optimization.decide_keep(failures, report)
+    if keep and report is not None:
+      metrics_path = os.environ.get("VERIFY_METRICS_PATH", VERIFY_METRICS_DEFAULT)
+      before_metrics, after_metrics = None, None
+      if report.get("metric"):
+        before_metrics = await self.read_metrics_file(
+            os.path.join(OPT_SNAPSHOT_DIR, metrics_path.lstrip("/"))
+        )
+        after_metrics = await self.read_metrics_file(metrics_path)
+      checked, note = optimization.verify_objective_report(
+          report, before_metrics, after_metrics
+      )
+      await self.session.log(f"optimization objective check: {note}")
+      if checked is None:
+        keep, reason = False, note
+      else:
+        keep, reason = optimization.decide_keep(failures, checked)
     if keep:
       return post_summary, True, reason
     restored = await self.restore_deliverables(snapped)
@@ -2276,7 +2309,11 @@ PYEOF"""
         # message with null content and no tool calls.
         self.messages.append(reply.message())
       text = visible(head + reply.text)
-      if final and text:
+      # Text emitted alongside tool calls is progress narration, not the final
+      # summary. If the run is cut off after such a turn, `finish()` falls back
+      # to `final_message`; recording the narration here would send a fragment
+      # such as "Now let's view M-101.png." to the grader.
+      if final and text and not reply.calls:
         self.session.final_message = text
       if not reply.calls:
         if visible(reply.text) and reply.finish == "length":

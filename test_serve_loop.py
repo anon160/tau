@@ -1,0 +1,97 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for the tool loop's final-message bookkeeping."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+
+import serve
+from test_serve_spec_gate import FakeSession
+
+
+def tool_call_reply(text: str) -> serve.Reply:
+  """Builds a reply that narrates progress and calls `view_image`."""
+  reply = serve.Reply()
+  reply.text = text
+  reply.finish = "tool_calls"
+  reply.calls[0] = {
+      "id": "call_0",
+      "name": "view_image",
+      "arguments": json.dumps({"path": "M-101.png"}),
+      "extra": {},
+      "function_extra": {},
+  }
+  return reply
+
+
+def text_reply(text: str) -> serve.Reply:
+  reply = serve.Reply()
+  reply.text = text
+  reply.finish = "stop"
+  return reply
+
+
+class FinalMessageTest(unittest.IsolatedAsyncioTestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.session = FakeSession(self.tmp.name)
+    self.agent = serve.Agent(self.session)
+
+  async def test_tool_call_narration_is_not_the_final_message(self):
+    calls = 0
+
+    async def fake_complete(tool_choice="auto", reserve=None, head=None):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        return tool_call_reply("Now let's view `M-101.png`.")
+      raise serve.CutOff("stream cut before the summary")
+
+    async def fake_tool(name, arguments):
+      return "image content"
+
+    self.agent.complete = fake_complete
+    self.agent.run_tool = fake_tool
+
+    out = await self.agent.run_loop(
+        [{"role": "user", "content": "route the MEP"}],
+        serve.TOOLS,
+        0.0,
+        final=True,
+    )
+    self.assertEqual(self.session.final_message, "")
+    self.assertNotIn("M-101.png", out)
+
+  async def test_a_completed_answer_is_recorded_as_the_final_message(self):
+    async def fake_complete(tool_choice="auto", reserve=None, head=None):
+      return text_reply("Delivered /app/output/design.ifc")
+
+    self.agent.complete = fake_complete
+    out = await self.agent.run_loop(
+        [{"role": "user", "content": "build the model"}],
+        serve.TOOLS,
+        0.0,
+        final=True,
+    )
+    self.assertEqual(out, "Delivered /app/output/design.ifc")
+    self.assertEqual(self.session.final_message, out)
+
+
+if __name__ == "__main__":
+  unittest.main()

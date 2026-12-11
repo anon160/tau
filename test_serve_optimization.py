@@ -129,6 +129,52 @@ class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
     await self.agent.restore_deliverables(snapped)
     self.assertEqual(self.read(awkward), "keep me")
 
+  def write_metrics_pair(self, cost):
+    self.write(
+        self.metrics_path,
+        json.dumps({
+            "compressive_strength": {"value": 4500, "unit": "psi"},
+            "installed_cost": {"value": cost, "unit": "USD"},
+        }),
+    )
+
+  async def test_verified_metric_rejects_a_false_improvement(self):
+    await self.start()
+    self.write_metrics_pair(5000)
+    snapped = await self.agent.snapshot_deliverables(
+        [self.design, self.second, self.metrics_path]
+    )
+    self.write(self.design, "design v2 (more expensive)")
+    self.write_metrics_pair(6000)
+    # The report claims 5000 -> 10, but the measured metric got worse.
+    self.write_report(before=5000, after=10, metric="installed_cost")
+    summary, kept, reason = await self.agent.finish_optimization(
+        snapped, self.summary("pre"), self.summary("post")
+    )
+    self.assertFalse(kept)
+    self.assertIn("did not improve", reason)
+    self.assertTrue(summary.startswith("pre"))
+    self.assertEqual(self.read(self.design), "design v1")
+
+  async def test_verified_metric_keeps_a_real_improvement(self):
+    await self.start()
+    self.write_metrics_pair(5000)
+    snapped = await self.agent.snapshot_deliverables(
+        [self.design, self.second, self.metrics_path]
+    )
+    self.write(self.design, "design v2 (cheaper)")
+    self.write_metrics_pair(4000)
+    self.write_report(before=5000, after=10, metric="installed_cost")
+    summary, kept, reason = await self.agent.finish_optimization(
+        snapped, self.summary("pre"), self.summary("post")
+    )
+    self.assertTrue(kept, reason)
+    self.assertTrue(summary.startswith("post"))
+    self.assertEqual(self.read(self.design), "design v2 (cheaper)")
+    self.assertTrue(
+        any("objective verified from metric" in m for m in self.session.logs)
+    )
+
   async def test_improved_and_compliant_design_is_kept(self):
     snapped = await self.start()
     self.write(self.design, "design v2")

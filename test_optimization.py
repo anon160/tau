@@ -64,6 +64,11 @@ class ParseReportTest(unittest.TestCase):
     self.assertEqual(parsed["direction"], "min")
     self.assertEqual((parsed["before"], parsed["after"]), (100.0, 80.0))
     self.assertEqual(parsed["bound"], 70.0)
+    self.assertEqual(parsed["metric"], "")
+
+  def test_metric_key_is_retained(self):
+    parsed = opt.parse_objective_report(self.report(metric="installed_cost"))
+    self.assertEqual(parsed["metric"], "installed_cost")
 
   def test_direction_aliases_and_fences(self):
     parsed = opt.parse_objective_report(
@@ -84,6 +89,61 @@ class ParseReportTest(unittest.TestCase):
         '{"direction": "min", "before": 1}',
     ):
       self.assertIsNone(opt.parse_objective_report(raw), raw)
+
+
+class VerifyObjectiveReportTest(unittest.TestCase):
+  REPORT = {
+      "direction": "min",
+      "before": 100.0,
+      "after": 80.0,
+      "unit": "USD",
+      "metric": "installed_cost",
+  }
+
+  @staticmethod
+  def metrics(value, unit="USD"):
+    return {"installed_cost": {"value": value, "unit": unit}}
+
+  def test_measured_values_replace_the_self_report(self):
+    checked, note = opt.verify_objective_report(
+        self.REPORT, self.metrics(120), self.metrics(90)
+    )
+    self.assertEqual((checked["before"], checked["after"]), (120.0, 90.0))
+    self.assertIn("verified", note)
+
+  def test_invented_improvement_is_overridden_by_the_measurement(self):
+    report = dict(self.REPORT, before=100.0, after=1.0)
+    checked, _ = opt.verify_objective_report(
+        report, self.metrics(500), self.metrics(600)
+    )
+    self.assertFalse(opt.objective_improved(checked))
+
+  def test_missing_metric_values_cannot_be_verified(self):
+    checked, note = opt.verify_objective_report(self.REPORT, {}, self.metrics(80))
+    self.assertIsNone(checked)
+    self.assertIn("cannot verify", note)
+
+  def test_non_numeric_metric_cannot_be_verified(self):
+    checked, _ = opt.verify_objective_report(
+        self.REPORT,
+        self.metrics("unknown"),
+        self.metrics(80),
+    )
+    self.assertIsNone(checked)
+
+  def test_changed_unit_cannot_be_verified(self):
+    checked, note = opt.verify_objective_report(
+        self.REPORT, self.metrics(100, "USD"), self.metrics(80, "EUR")
+    )
+    self.assertIsNone(checked)
+    self.assertIn("unit changed", note)
+
+  def test_report_without_a_metric_stays_self_reported(self):
+    report = dict(self.REPORT)
+    report.pop("metric")
+    checked, note = opt.verify_objective_report(report, {}, {})
+    self.assertEqual(checked, report)
+    self.assertIn("self-reported", note)
 
 
 class ImprovementTest(unittest.TestCase):

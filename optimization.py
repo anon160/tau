@@ -90,7 +90,7 @@ def parse_objective_report(raw: str) -> dict[str, Any] | None:
   """Parses the worker's `objective.json`.
 
   Expected shape: `{"direction": "min"|"max", "before": n, "after": n}` with
-  optional `unit`, `bound` and `description`.
+  optional `unit`, `bound`, `description` and `metric`.
 
   Returns:
     A normalized dict with `direction` (`min` or `max`) and float `before` and
@@ -118,6 +118,7 @@ def parse_objective_report(raw: str) -> dict[str, Any] | None:
       "unit": str(data.get("unit") or ""),
       "bound": _finite_number(data.get("bound")),
       "description": str(data.get("description") or ""),
+      "metric": str(data.get("metric") or "").strip(),
   }
 
 
@@ -132,6 +133,66 @@ def objective_improved(report: dict[str, Any], rel_tol: float = 1e-6) -> bool:
   if report["direction"] == "min":
     return after < before - tol
   return after > before + tol
+
+
+def _report_metric_value(
+    metrics: Any, key: str
+) -> tuple[float, str] | None:
+  """Returns `(value, unit)` for one `applies_to` key in a metrics object."""
+  entry = metrics.get(key) if isinstance(metrics, dict) else None
+  if not isinstance(entry, dict):
+    return None
+  value = _finite_number(entry.get("value"))
+  if value is None:
+    return None
+  return value, str(entry.get("unit") or "")
+
+
+def verify_objective_report(
+    report: dict[str, Any],
+    before_metrics: Any,
+    after_metrics: Any,
+) -> tuple[dict[str, Any] | None, str]:
+  """Replaces self-reported objective values with measured metric values.
+
+  The worker may add `"metric": "<applies_to key>"` to `objective.json`. The
+  harness then re-reads that key from the pre-optimization metrics snapshot and
+  the final `deliverable_metrics.json`, so a wrong or invented `before`/`after`
+  cannot justify keeping a worse design. Reports without a `metric` key keep
+  the self-reported values, but are flagged in the returned note.
+
+  Args:
+    report: Parsed `objective.json`.
+    before_metrics: Metrics object captured before the optimization round.
+    after_metrics: Metrics object read after it.
+
+  Returns:
+    `(report, note)` where `report` has verified `before`/`after` values, or
+    `None` when the named metric cannot be measured consistently.
+  """
+  key = str(report.get("metric") or "").strip()
+  if not key:
+    return report, "objective report is self-reported (no metric key)"
+  before = _report_metric_value(before_metrics, key)
+  after = _report_metric_value(after_metrics, key)
+  if before is None or after is None:
+    return None, (
+        f"cannot verify objective metric {key!r}: missing or non-numeric in "
+        "deliverable_metrics.json or its pre-optimization snapshot"
+    )
+  before_unit, after_unit = before[1].strip().lower(), after[1].strip().lower()
+  if before_unit != after_unit:
+    return None, (
+        f"cannot verify objective metric {key!r}: unit changed "
+        f"({before[1] or 'unitless'} -> {after[1] or 'unitless'})"
+    )
+  checked = dict(report)
+  checked["before"] = before[0]
+  checked["after"] = after[0]
+  return checked, (
+      f"objective verified from metric {key!r}: "
+      f"{before[0]:g} -> {after[0]:g}"
+  )
 
 
 def decide_keep(
@@ -216,8 +277,10 @@ task requirement intact. Never relax a constraint and never edit `{constraints_p
 5. Keep all deliverables consistent with each other: schedules, workbook, memo and drawings must show the same final \
 design and numbers.
 6. When finished, write `{report_path}` as JSON: \
-{{"direction": "min" or "max", "before": <number>, "after": <number>, "unit": "<unit>", "bound": <number or null>, \
-"description": "<what the number measures>"}}. "after" must be recomputed from the final files, not estimated.
+{{"direction": "min" or "max", "before": <number>, "after": <number>, "unit": "<unit>", "metric": "<applies_to key in \
+{metrics_path} that measures the objective>", "bound": <number or null>, "description": "<what the number measures>"}}. \
+"after" must be recomputed from the final files, not estimated. The harness re-reads `metric` from the \
+pre-optimization snapshot and the final metrics file; a wrong `before`/`after` will be rejected.
 
 If you cannot find a better compliant design, say so and leave the files unchanged. The harness kept a copy of the \
 deliverables from before this step and restores it if the gate fails or the objective did not improve. Reply with a \
@@ -248,8 +311,8 @@ and found a feasible design improving the objective from {baseline_obj:g} to {be
 `best_x = {best_x_json}`
 
 Materialize this exact `best_x` into your final deliverables and `{metrics_path}`, run `python3 {verify_path}` to verify \
-the frozen gate on the real files, and write `{report_path}` with `"before": {baseline_obj:g}` and `"after"` recomputed \
-from the final files."""
+the frozen gate on the real files, and write `{report_path}` with `"before": {baseline_obj:g}`, `"after"` recomputed \
+from the final files, and `"metric"` naming the `applies_to` key that measures the objective."""
 
 
 def validate_model_spec(variables: Any) -> tuple[bool, str]:
