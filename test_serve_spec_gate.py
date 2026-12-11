@@ -318,6 +318,21 @@ class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
     with open(log_path, "r", encoding="utf-8") as fh:
       self.assertEqual(len(fh.readlines()), 2)
 
+  async def test_solution_py_precheck_uses_configured_timeout(self):
+    sol_path = os.path.join(self.workdir, "solution.py")
+    with open(sol_path, "w", encoding="utf-8") as fh:
+      fh.write("import sys, time\n_ = sys.argv\ntime.sleep(2)\n")
+    old = serve.PRECHECK_SOLUTION_TIMEOUT_SEC
+    serve.PRECHECK_SOLUTION_TIMEOUT_SEC = 0.5
+    self.addCleanup(
+        setattr, serve, "PRECHECK_SOLUTION_TIMEOUT_SEC", old
+    )
+    report, failures = await self.agent.precheck_deliverables(
+        "", f"Implemented {sol_path}"
+    )
+    self.assertIn("timed out after 0.5s", report)
+    self.assertEqual(failures, [])
+
 
 class UnresolvedFailureNoteTest(unittest.TestCase):
   def test_no_failures_leaves_summary_untouched(self):

@@ -93,6 +93,14 @@ DIRECT_MCP_CHARS = 40_000
 # functions one request may offer (OpenAI's limit), the built-in four included
 MAX_TOOLS = 128
 KEEP_RECENT_RESULTS = 12
+# The task contract gives an embedded solution.py up to 300 s. The precheck is
+# only a courtesy before the verifier runs that script, so it uses a shorter
+# budget that still covers slow-but-valid solutions; the outer cap leaves room
+# for the format checks around it.
+PRECHECK_SOLUTION_TIMEOUT_SEC = int(
+    os.environ.get("PRECHECK_SOLUTION_TIMEOUT_SEC", "120")
+)
+PRECHECK_TIMEOUT_SEC = int(os.environ.get("PRECHECK_TIMEOUT_SEC", "180"))
 FINISH_MARGIN_SEC = 180
 CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
@@ -1209,13 +1217,13 @@ for p in paths:
             os.remove(_out_ifc)
           _sol_err, _sol_warn = [], []
           try:
-            _r = _sp.run([_sys.executable, p, _out_ifc], capture_output=True, text=True, timeout=20)
+            _r = _sp.run([_sys.executable, p, _out_ifc], capture_output=True, text=True, timeout={PRECHECK_SOLUTION_TIMEOUT_SEC})
             if _r.returncode != 0:
               _sol_err.append(f"INVALID FORMAT ({{p}}): execution failed (rc={{_r.returncode}}): {{(_r.stderr or _r.stdout)[-400:]}}")
             elif os.path.isfile(_out_ifc) and os.path.getsize(_out_ifc) > 0:
               paths.append(_out_ifc)
           except _sp.TimeoutExpired:
-            _sol_warn.append(f"WARNING ({{p}}): precheck execution timed out after 20s; skipped")
+            _sol_warn.append(f"WARNING ({{p}}): precheck execution timed out after {PRECHECK_SOLUTION_TIMEOUT_SEC}s; skipped")
           sol_results[p] = {{"sha": _sha, "errors": _sol_err, "warnings": _sol_warn}}
           failed.extend(_sol_err)
           warnings.extend(_sol_warn)
@@ -1239,7 +1247,7 @@ except Exception:
 print(json.dumps({{"passed": passed, "failed": failed, "warnings": warnings, "sol_results": sol_results}}))
 PYEOF"""
     try:
-      result = await self.session.exec(script, 45)
+      result = await self.session.exec(script, PRECHECK_TIMEOUT_SEC)
     except Exception as exc:
       return f"Pre-check execution failed: {exc}", []
     if result.get("exit_code") != 0:
