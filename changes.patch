@@ -1,0 +1,2208 @@
+--- a/spec_constraints.py
++++ b/spec_constraints.py
+@@ -30,8 +30,10 @@
+ from dataclasses import asdict, dataclass
+ import hashlib
+ import json
++import os
+ import re
+ from typing import Any
++import unicodedata
+ 
+ try:  # Pint is installed by requirements.txt; degrade rather than crash.
+   import pint
+@@ -80,7 +82,6 @@
+     "sq ft": "foot**2",
+     "sf": "foot**2",
+     "sq in": "inch**2",
+-    "si": "inch**2",
+     "m2": "m**2",
+     "m3": "m**3",
+     "l": "liter",
+@@ -213,9 +214,16 @@
+ # A unit that can follow a numeric threshold. Longer alternatives come first
+ # where one spelling is a prefix of another (m3/s before m, kPa before Pa).
+ _UNIT_PATTERN = (
+-    r"%(?=\s|$|[,.;:)])|(?:m3/s|m/s|km/h|mph|kph|psf|psi|ksi|klf|plf|kPa|MPa|"
+-    r"GPa|Pa|kips?|kN|N|lbf|lb|mm|cm|km|min|m|in\.?|ft\.?|yd|cy|gpm|cfm|fps|"
+-    r"kVA|kW|MW|kV|mA|A|Hz|W|degC|degF|K|hour|hr|s)\b"
++    r"%(?=\s|$|[,.;:)])|(?:"
++    # Unambiguous spellings: "PSI", "KPA", "GPM" are all fine.
++    r"(?i:m3/s|m/s|km/h|mph|kph|psf|psi|ksi|klf|plf|kPa|GPa|Pa|kips?|kN|lbf|lb|"
++    r"mm|cm|km|min|yd|cy|gpm|cfm|fps|kVA|kW|kV|Hz|degC|degF|in\.?|ft\.?|"
++    r"hour|hr)"
++    r"|"
++    # Case carries meaning here (MPa vs mPa, MW vs mW), and a lone lowercase
++    # "a"/"s"/"k" is almost always prose, so these match exactly as written.
++    r"(?-i:MPa|MW|mA|A|N|W|K|m|s)"
++    r")\b"
+ )
+ _CLAUSE_PATTERN = (
+     r"(?:(?P<clause>(?:Clause|Section|Art\.?|Article|Req\.?|Item|§)\s*"
+@@ -259,6 +267,15 @@
+     re.IGNORECASE,
+ )
+ 
++# A second bound on the same quantity: "... at least 8 in. and no more than 12 in."
++_FOLLOW_ON_RE = re.compile(
++    r"^\.?\s*[,;]?\s*(?:and|but)\s+"
++    + _OP_PATTERN
++    + r"\s+(?P<val>-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*"
++    + rf"(?P<unit>{_UNIT_PATTERN})",
++    re.IGNORECASE,
++)
++
+ _AUX = re.compile(
+     r"\b(?:shall|will|must|should|is|are|was|were|be|being|been|has|have|"
+     r"had|can|may)\b",
+@@ -285,7 +302,7 @@
+     "N", "kN", "lbf", "kip", "klf", "plf",
+     "kg", "g", "lb",
+     "m**3/s", "gpm", "cfm", "m/s", "fps", "km/h", "kph", "mph",
+-    "V", "kV", "A", "mA", "W", "kW", "MW", "kVA", "Hz",
++    "V", "kV", "A", "mA", "W", "mW", "kW", "MW", "kVA", "Hz",
+     "K", "degC", "degF", "second", "minute", "hour",
+     "dimensionless", "%", "percent",
+ ]
+@@ -306,6 +323,30 @@
+   normalized_value: float | None = None
+   normalized_unit: str = ""
+   source: str = "planner"
++  # Verbatim text of the spec that states this requirement (optional).
++  source_quote: str = ""
++
++
++# Spellings whose meaning depends on case. These are looked up before the
++# lowercase table, which would otherwise read "mW" (milliwatt) as megawatt.
++UNIT_ALIASES_EXACT: dict[str, str] = {
++    "mW": "milliwatt",
++    "MW": "megawatt",
++    "mPa": "millipascal",
++    "MPa": "MPa",
++    "mA": "milliampere",
++    "MA": "megaampere",
++    "mV": "millivolt",
++    "MV": "megavolt",
++    "Mm": "megameter",
++}
++
++
++_AMBIGUOUS_LOWER = {
++    lowered
++    for lowered in {k.lower() for k in UNIT_ALIASES_EXACT}
++    if len({UNIT_ALIASES_EXACT[k] for k in UNIT_ALIASES_EXACT if k.lower() == lowered}) > 1
++}
+ 
+ 
+ def canonical_unit(unit: str) -> str:
+@@ -313,6 +354,8 @@
+   raw = (unit or "").strip()
+   if not raw:
+     return "dimensionless"
++  if raw in UNIT_ALIASES_EXACT:
++    return UNIT_ALIASES_EXACT[raw]
+   return UNIT_ALIASES.get(raw.lower(), raw)
+ 
+ 
+@@ -366,6 +409,7 @@
+   applies_to = str(item.get("applies_to") or "").strip()
+   source = str(item.get("source") or "planner").strip() or "planner"
+   source_ref = str(item.get("source_ref") or "").strip()
++  source_quote = str(item.get("source_quote") or "").strip()
+   if not clause or not quantity or not applies_to:
+     raise ValueError("Constraint missing required clause, quantity, or applies_to")
+ 
+@@ -394,6 +438,7 @@
+       normalized_value=normalized_value,
+       normalized_unit=normalized_unit,
+       source=source,
++      source_quote=source_quote,
+       source_ref=source_ref,
+   )
+ 
+@@ -468,21 +513,34 @@
+     clause = (match.groupdict().get("clause") or "").strip()
+     clause = clause or f"{source_doc}:L{line_no}"
+     slug = re.sub(r"[^a-z0-9]+", "_", qty.lower()).strip("_") or "metric"
+-    try:
+-      found.append(
+-          normalize_constraint({
+-              "source_doc": source_doc,
+-              "clause": clause,
+-              "quantity": qty,
+-              "unit": unit,
+-              "operator": op,
+-              "threshold": val,
+-              "applies_to": slug,
+-              "source": "deterministic",
+-          })
+-      )
+-    except Exception:
+-      continue
++    bounds = [(op, val, unit)]
++    follow = _FOLLOW_ON_RE.match(line[end:])
++    if follow:
++      try:
++        bounds.append((
++            canonical_op(follow.group("op")),
++            float(follow.group("val")),
++            (follow.group("unit") or "").strip(),
++        ))
++        accepted.append((end, end + follow.end()))
++      except (ValueError, TypeError):
++        pass
++    for b_op, b_val, b_unit in bounds:
++      try:
++        found.append(
++            normalize_constraint({
++                "source_doc": source_doc,
++                "clause": clause,
++                "quantity": qty,
++                "unit": b_unit,
++                "operator": b_op,
++                "threshold": b_val,
++                "applies_to": slug,
++                "source": "deterministic",
++            })
++        )
++      except Exception:
++        continue
+   return found
+ 
+ 
+@@ -591,6 +649,82 @@
+   return merged, skipped
+ 
+ 
++def _op_family(op: str) -> str:
++  if op in ("<=", "<"):
++    return "upper"
++  if op in (">=", ">"):
++    return "lower"
++  return op
++
++
++def _comparable_values(
++    a: Constraint, b: Constraint
++) -> tuple[float, float] | None:
++  """Returns both thresholds in one unit, or None if they can't be compared."""
++  if (
++      a.normalized_value is not None
++      and b.normalized_value is not None
++      and a.normalized_unit
++      and a.normalized_unit == b.normalized_unit
++  ):
++    return a.normalized_value, b.normalized_value
++  if a.unit.strip().lower() == b.unit.strip().lower():
++    return a.threshold, b.threshold
++  return None
++
++
++def merge_with_baseline(
++    constraints: list[Constraint], baseline: list[Constraint]
++) -> tuple[list[Constraint], list[str]]:
++  """Keeps baseline (task-text) constraints as a floor under later constraints.
++
++  A later constraint set (for example planner JSON the worker wrote) may add
++  requirements or tighten a baseline one, but it can not drop or loosen a
++  requirement that came straight from the task statement. A baseline
++  constraint is restored when no equal-or-stricter constraint covers it.
++
++  Returns:
++    `(merged, notes)` where notes describe each restoration, for logging.
++  """
++  merged = list(constraints)
++  notes: list[str] = []
++  for base in baseline:
++    family = _op_family(base.operator)
++    peers = [
++        c for c in merged
++        if c.applies_to == base.applies_to and _op_family(c.operator) == family
++    ]
++    covered = False
++    looser: list[Constraint] = []
++    for peer in peers:
++      values = _comparable_values(peer, base)
++      if values is None:
++        continue
++      peer_v, base_v = values
++      tol = 1e-9 * abs(base_v) + 1e-12
++      if family == "upper":
++        ok = peer_v <= base_v + tol
++      elif family == "lower":
++        ok = peer_v >= base_v - tol
++      else:
++        ok = peer.operator == base.operator and abs(peer_v - base_v) <= tol
++      if ok:
++        covered = True
++        break
++      looser.append(peer)
++    if covered:
++      continue
++    for peer in looser:
++      merged.remove(peer)
++    what = f"{base.applies_to} {base.operator} {base.threshold:g} {base.unit}"
++    notes.append(
++        ("kept task limit over looser constraint: " if looser
++         else "restored dropped task constraint: ") + what
++    )
++    merged.append(base)
++  return merged, notes
++
++
+ def _unit_family_table(
+     constraints: list[Constraint],
+ ) -> dict[str, dict[str, list[float]]]:
+@@ -606,8 +740,14 @@
+       if affine is None:
+         continue
+       scale, offset = affine
+-      table[candidate.strip().lower()] = [scale, offset]
++      exact = candidate.strip()
++      table[exact] = [scale, offset]
+       table[canonical_unit(candidate).strip().lower()] = [scale, offset]
++      # "mW"/"MW" and "mPa"/"MPa" collide once lowercased; leaving the
++      # lowercase key out makes an ambiguous report fail instead of being
++      # silently read as the wrong prefix.
++      if exact.lower() not in _AMBIGUOUS_LOWER:
++        table[exact.lower()] = [scale, offset]
+     table[target.strip().lower()] = [1.0, 0.0]
+   return families
+ 
+@@ -622,10 +762,27 @@
+ import os
+ import sys
+ 
+-if "/tmp" not in sys.path:
+-  sys.path.insert(0, "/tmp")
++# The extractor module is embedded below so that it is covered by this
++# script's SHA-256 freeze (nothing in /tmp can alter what it extracts).
++_DEXT_SOURCE = __DEXT_SOURCE__
++
++
++def _load_dext():
++  import types
++
++  if _DEXT_SOURCE:
++    module = types.ModuleType("deliverable_extractors")
++    exec(compile(_DEXT_SOURCE, "<deliverable_extractors>", "exec"), module.__dict__)
++    return module
++  if "/tmp" not in sys.path:
++    sys.path.insert(0, "/tmp")
++  import deliverable_extractors
++
++  return deliverable_extractors
++
++
+ try:
+-  import deliverable_extractors as _dext
++  _dext = _load_dext()
+ except Exception:
+   _dext = None
+ 
+@@ -649,12 +806,36 @@
+     "!=": operator.ne,
+ }
+ 
++# Unit conversion leaves ~1e-15 relative noise, so a value sitting exactly on
++# the limit (86 degF vs 30 degC) must not flip to a failure.
++_CLAUSE_COUNT = {}
++for _c in CONSTRAINTS:
++  _CLAUSE_COUNT[_c["clause"]] = _CLAUSE_COUNT.get(_c["clause"], 0) + 1
++
++
++def compare(op, actual, target):
++  tol = 1e-9 * abs(target) + 1e-12
++  if op == "<=":
++    return actual <= target + tol
++  if op == ">=":
++    return actual >= target - tol
++  if op == "<":
++    return actual < target - tol
++  if op == ">":
++    return actual > target + tol
++  if op == "==":
++    return abs(actual - target) <= tol
++  if op == "!=":
++    return abs(actual - target) > tol
++  raise ValueError(f"Unsupported operator {op!r}")
++
+ 
+ def to_normalized(value, unit, target_unit):
+   if not target_unit or (unit or "").strip().lower() == target_unit.strip().lower():
+     return float(value)
+   table = UNIT_FACTORS.get(target_unit, {})
+-  key = (unit or "dimensionless").strip().lower()
++  exact = (unit or "dimensionless").strip()
++  key = exact if exact in table else exact.lower()
+   if key not in table:
+     raise ValueError(f"Cannot convert unit {unit!r} to {target_unit!r}")
+   scale, offset = table[key]
+@@ -704,7 +885,12 @@
+   for c in CONSTRAINTS:
+     clause = c["clause"]
+     key = c["applies_to"]
+-    check_name = CLAUSE_CHECKS.get(f"{clause}|{key}", "check")
++    check_name = CLAUSE_CHECKS.get(
++        f"{clause}|{key}|{c['operator']}|{c['threshold']:g}", "check"
++    )
++    cov = clause
++    if _CLAUSE_COUNT.get(clause, 0) > 1:
++      cov = f"{clause} [{c['operator']} {c['threshold']:g}]"
+     source_ref = (c.get("source_ref") or "").strip()
+     raw_val = None
+     raw_unit = c["unit"]
+@@ -712,7 +898,7 @@
+     if source_ref:
+       if _dext is None:
+         errors.append(f"[{clause} -> {check_name}] deliverable_extractors unavailable for {source_ref}")
+-        coverage[clause] = "ERROR"
++        coverage[cov] = "ERROR"
+         continue
+       try:
+         raw_val, ext_unit = _dext.extract_from_source_ref(source_ref)
+@@ -720,7 +906,7 @@
+           raw_unit = ext_unit
+       except Exception as exc:
+         errors.append(f"[{clause} -> {check_name}] Failed extracting {source_ref}: {exc}")
+-        coverage[clause] = "MISSING_METRIC"
++        coverage[cov] = "MISSING_METRIC"
+         continue
+     else:
+       if metrics is None:
+@@ -732,7 +918,7 @@
+               f"[{clause} -> {check_name}] Missing {METRICS_PATH} (and no source_ref). "
+               f"Required keys are in {template}."
+           )
+-        coverage[clause] = "MISSING_METRIC"
++        coverage[cov] = "MISSING_METRIC"
+         continue
+       entry = metrics.get(key)
+       if not isinstance(entry, dict) or "value" not in entry:
+@@ -741,14 +927,14 @@
+             f"{METRICS_PATH} (expected {c['operator']} {c['threshold']} "
+             f"{c['unit']})"
+         )
+-        coverage[clause] = "MISSING_METRIC"
++        coverage[cov] = "MISSING_METRIC"
+         continue
+       if entry.get("value") is None:
+         errors.append(
+             f"[{clause} -> {check_name}] Metric {key!r} is null; fill in the "
+             f"computed value in {METRICS_PATH}"
+         )
+-        coverage[clause] = "MISSING_METRIC"
++        coverage[cov] = "MISSING_METRIC"
+         continue
+       raw_val = entry["value"]
+       raw_unit = str(entry.get("unit") or c["unit"])
+@@ -760,22 +946,31 @@
+           c["normalized_unit"],
+       )
+       target_norm = float(c["normalized_value"])
+-      if not OPS[c["operator"]](actual_norm, target_norm):
++      if not compare(c["operator"], actual_norm, target_norm):
+         errors.append(
+             f"[{clause} -> {check_name}] {c['quantity']} ({key}): "
+             f"{actual_norm:.6g} {c['normalized_unit']} fails "
+             f"{c['operator']} {target_norm:.6g} {c['normalized_unit']} "
+             f"(spec: {c['threshold']} {c['unit']})"
+         )
+-        coverage[clause] = "FAIL"
++        coverage[cov] = "FAIL"
+       else:
+-        coverage[clause] = "PASS"
++        coverage[cov] = "PASS"
+     except Exception as exc:
+       errors.append(f"[{clause} -> {check_name}] Evaluation error: {exc}")
+-      coverage[clause] = "ERROR"
++      coverage[cov] = "ERROR"
+   return errors, coverage
+ 
+ 
++def check_warnings():
++  if _dext is None or not DELIVERABLES or not hasattr(_dext, "sanity_warnings"):
++    return []
++  try:
++    return list(_dext.sanity_warnings(DELIVERABLES))
++  except Exception:
++    return []
++
++
+ def main():
+   errors = check_deliverables()
+   c_errors, coverage = check_constraints()
+@@ -783,6 +978,7 @@
+   print(json.dumps({
+       "passed": not errors,
+       "errors": errors,
++      "warnings": check_warnings(),
+       "coverage": coverage,
+   }))
+   return 0 if not errors else 1
+@@ -793,14 +989,38 @@
+ '''
+ 
+ 
++def _read_extractors_source() -> str:
++  path = os.path.join(
++      os.path.dirname(os.path.abspath(__file__)), "deliverable_extractors.py"
++  )
++  try:
++    with open(path, "r", encoding="utf-8") as fh:
++      return fh.read()
++  except OSError:
++    return ""
++
++
+ def generate_verify_script(
+-    constraints: list[Constraint], deliverables: list[str]
++    constraints: list[Constraint],
++    deliverables: list[str],
++    extractors_source: str | None = None,
+ ) -> str:
+-  """Generates an executable, traceable `/tmp/verify_spec.py`."""
++  """Generates an executable, traceable `/tmp/verify_spec.py`.
++
++  Args:
++    constraints: Constraints to verify.
++    deliverables: Deliverable paths to sanity-check.
++    extractors_source: Source of `deliverable_extractors.py` to embed, so the
++      script's SHA-256 freeze covers it. Defaults to the file beside this
++      module; if that is unavailable the script falls back to importing it
++      from `/tmp`.
++  """
++  if extractors_source is None:
++    extractors_source = _read_extractors_source()
+   serialized = [asdict(c) for c in constraints]
+   unit_tables = _unit_family_table(constraints)
+   clause_map = {
+-      f"{c.clause}|{c.applies_to}": (
++      f"{c.clause}|{c.applies_to}|{c.operator}|{c.threshold:g}": (
+           f"check_{idx:03d}_"
+           f"{re.sub(r'[^a-z0-9]+', '_', c.applies_to.lower()).strip('_') or 'req'}"
+       )
+@@ -813,6 +1033,8 @@
+       .replace("__CONSTRAINTS__", json.dumps(serialized, indent=2))
+       .replace("__UNIT_FACTORS__", json.dumps(unit_tables, indent=2))
+       .replace("__CLAUSE_CHECKS__", json.dumps(clause_map, indent=2))
++      # Last, so placeholder-like text inside the embedded source is untouched.
++      .replace("__DEXT_SOURCE__", json.dumps(extractors_source))
+   )
+ 
+ 
+@@ -881,6 +1103,89 @@
+   return not issues, issues
+ 
+ 
++_QUOTE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
++_QUOTE_FRACTION_RE = re.compile(r"(\d+)\s+(\d+)/(\d+)|(\d+)/(\d+)")
++
++
++def _fold_text(text: str) -> str:
++  """Lowercases and unifies whitespace, dashes and quotes for matching."""
++  folded = unicodedata.normalize("NFKC", text or "")
++  folded = re.sub(r"[\u2010-\u2015\u2212]", "-", folded)
++  folded = re.sub(r"[\u2018\u2019]", "'", folded)
++  folded = re.sub(r"[\u201c\u201d]", '"', folded)
++  return re.sub(r"\s+", " ", folded).strip().lower()
++
++
++def _numbers_in(text: str) -> list[float]:
++  plain = (text or "").replace(",", "")
++  found = [float(m) for m in _QUOTE_NUMBER_RE.findall(plain)]
++  for m in _QUOTE_FRACTION_RE.finditer(plain):
++    if m.group(1):
++      den = int(m.group(3))
++      if den:
++        found.append(int(m.group(1)) + int(m.group(2)) / den)
++    elif int(m.group(5)):
++      found.append(int(m.group(4)) / int(m.group(5)))
++  return found
++
++
++def verify_quotes(
++    constraints: list[Constraint],
++    corpus: dict[str, str],
++    require_quote: bool = False,
++) -> tuple[list[Constraint], list[str]]:
++  """Keeps only constraints whose cited source text really says so.
++
++  An extractor (typically a model) proposes constraints with a verbatim
++  `source_quote`. A hallucinated limit fails here because its quote is not in
++  the document, or the quote does not contain the threshold it claims.
++
++  Args:
++    constraints: Candidate constraints.
++    corpus: Document name -> extracted text. A constraint is checked against
++      the document named by `source_doc` when one matches, otherwise against
++      every document.
++    require_quote: Reject constraints that carry no quote at all.
++
++  Returns:
++    `(kept, rejected)` where each rejected entry says why.
++  """
++  folded = {name: _fold_text(text) for name, text in (corpus or {}).items()}
++  kept: list[Constraint] = []
++  rejected: list[str] = []
++  for c in constraints:
++    label = f"{c.applies_to} ({c.clause})"
++    quote = _fold_text(c.source_quote)
++    if not quote:
++      if require_quote:
++        rejected.append(f"{label}: no source_quote")
++      else:
++        kept.append(c)
++      continue
++    doc_key = next(
++        (
++            name for name in folded
++            if c.source_doc and (
++                c.source_doc.lower() in name.lower()
++                or name.lower() in c.source_doc.lower()
++            )
++        ),
++        None,
++    )
++    haystacks = [folded[doc_key]] if doc_key else list(folded.values())
++    if not any(quote in text for text in haystacks):
++      rejected.append(f"{label}: quote not found in source text")
++      continue
++    tol = 1e-9 * abs(c.threshold) + 1e-12
++    if not any(abs(n - c.threshold) <= tol for n in _numbers_in(c.source_quote)):
++      rejected.append(
++          f"{label}: quote does not contain threshold {c.threshold:g}"
++      )
++      continue
++    kept.append(c)
++  return kept, rejected
++
++
+ def sha256_bytes(data: bytes) -> str:
+   """Returns hex SHA-256 digest for integrity verification."""
+   return hashlib.sha256(data).hexdigest()
+--- a/serve.py
++++ b/serve.py
+@@ -34,11 +34,13 @@
+ import os
+ import posixpath
+ import re
++import shlex
+ import sys
+ import types
+ from typing import Any
+ 
+ import openai
++import optimization
+ import spec_constraints
+ import taskbridge
+ 
+@@ -46,6 +48,20 @@
+     "SPEC_CONSTRAINTS_PATH", "/tmp/spec_constraints.json"
+ )
+ VERIFY_SPEC_PATH = os.environ.get("VERIFY_SPEC_PATH", "/tmp/verify_spec.py")
++# Task-text constraints found before the worker runs stay in force even if the
++# worker later writes planner JSON without (or looser than) them.
++SPEC_LOCK_BASELINE = os.environ.get("SPEC_LOCK_BASELINE", "1") != "0"
++
++# Post-compliance optimization round (see optimization.py). It runs only when
++# the task states an objective, the gate already passes and time remains.
++OPTIMIZE_ROUND = os.environ.get("OPTIMIZE_ROUND", "1") != "0"
++OPT_MIN_SECONDS = float(os.environ.get("OPT_MIN_SECONDS", "600"))
++OPT_MAX_TURNS = int(os.environ.get("OPT_MAX_TURNS", "80"))
++OBJECTIVE_REPORT_PATH = os.environ.get(
++    "OBJECTIVE_REPORT_PATH", "/tmp/objective.json"
++)
++OPT_SNAPSHOT_DIR = os.environ.get("OPT_SNAPSHOT_DIR", "/tmp/opt_snapshot")
++VERIFY_METRICS_DEFAULT = "/tmp/deliverable_metrics.json"
+ 
+ MODEL = os.environ.get("MODEL_NAME", "")
+ # The model's highest reasoning level: max for Claude, GLM, GPT-6 and
+@@ -856,6 +872,25 @@
+ )
+ 
+ 
++def append_unresolved_failures(summary: str, failures: list[str]) -> str:
++  """Appends checks that still fail to the final message.
++
++  The harness stops fixing when time runs out; returning a clean-looking
++  summary at that point would claim compliance the gate did not confirm.
++  """
++  if not failures:
++    return summary
++  shown = failures[:10]
++  lines = [f"- {f}" for f in shown]
++  if len(failures) > len(shown):
++    lines.append(f"- ... and {len(failures) - len(shown)} more")
++  return (
++      f"{(summary or '').rstrip()}\n\n## Unresolved deterministic checks\n"
++      "These automated checks were still failing when time ran out:\n"
++      + "\n".join(lines)
++  )
++
++
+ def extract_deliverable_paths(
+     plan: str, summary: str, workdir: str
+ ) -> list[str]:
+@@ -925,6 +960,12 @@
+     self.verify_spec_sha256: str = ""
+     self.verify_spec_bytes: bytes = b""
+     self.frozen_constraint_count: int = 0
++    # Constraints from the task text at the first build. Later (worker-written)
++    # planner JSON can tighten these but not drop or loosen them.
++    self.baseline_constraints: list = []
++    self.baseline_captured: bool = False
++    # Deliverable paths named in spec_constraints.json, for snapshotting.
++    self.spec_deliverables: list[str] = []
+     self.spec_gate_error: str = ""
+     self.spec_prompt: str = ""
+     self.pending_images: list[tuple[str, str, str]] = []
+@@ -1225,6 +1266,10 @@
+   ) -> str:
+     """Builds, audits, installs, and SHA-256-freezes `/tmp/verify_spec.py`.
+ 
++    Constraints found on the first call (the task text, before the worker
++    runs) are a floor: later planner JSON may tighten them but not drop or
++    loosen them (`SPEC_LOCK_BASELINE=0` turns this off).
++
+     Planner JSON in `/tmp/spec_constraints.json` is authoritative. Regex
+     extraction from `task`/`plan` is a fallback only: line-derived guesses are
+     merged only when the planner produced no constraints, and explicitly
+@@ -1266,6 +1311,17 @@
+           "spec_constraints dropped: " + "; ".join(skipped[:10])
+       )
+ 
++    if SPEC_LOCK_BASELINE:
++      if not self.baseline_captured:
++        self.baseline_captured = True
++        self.baseline_constraints = list(constraints)
++      elif self.baseline_constraints:
++        constraints, notes = spec_constraints.merge_with_baseline(
++            constraints, self.baseline_constraints
++        )
++        if notes:
++          await self.session.log("spec baseline: " + "; ".join(notes[:10]))
++
+     deliverables = extract_deliverable_paths(plan, "", self.session.workdir)
+     if raw_json:
+       try:
+@@ -1282,6 +1338,8 @@
+       except Exception:
+         pass
+ 
++    self.spec_deliverables = list(deliverables)
++
+     if not constraints:
+       if upgrade_only:
+         return ""
+@@ -1339,6 +1397,206 @@
+     await self.session.log(f"verify_spec gate: {note}")
+     return note
+ 
++  async def snapshot_deliverables(self, paths: list[str]) -> list[str]:
++    """Copies existing deliverables into `OPT_SNAPSHOT_DIR`.
++
++    Args:
++      paths: Absolute candidate deliverable paths.
++
++    Returns:
++      The paths that existed and were copied (the ones `restore_deliverables`
++      can put back).
++    """
++    if not paths:
++      return []
++    quoted = " ".join(shlex.quote(p) for p in paths)
++    snap = shlex.quote(OPT_SNAPSHOT_DIR)
++    cmd = (
++        f"rm -rf {snap} && mkdir -p {snap}\n"
++        f"for p in {quoted}; do\n"
++        f'  if [ -e "$p" ]; then cp -a --parents -- "$p" {snap}/ && echo "$p"; fi\n'
++        "done\n"
++    )
++    try:
++      res = await self.session.exec(cmd, 60)
++    except Exception as exc:
++      await self.session.log(f"optimization snapshot failed: {exc}")
++      return []
++    if res.get("exit_code") != 0:
++      await self.session.log(
++          f"optimization snapshot exited {res.get('exit_code')}: "
++          f"{(res.get('output') or '')[:300]}"
++      )
++      return []
++    return [
++        line.strip()
++        for line in (res.get("output") or "").splitlines()
++        if line.strip() in paths
++    ]
++
++  async def restore_deliverables(self, paths: list[str]) -> bool:
++    """Puts snapshotted deliverables back, overwriting the optimized ones."""
++    if not paths:
++      return False
++    quoted = " ".join(shlex.quote(p) for p in paths)
++    snap = OPT_SNAPSHOT_DIR
++    cmd = (
++        "set -e\n"
++        f"for p in {quoted}; do\n"
++        f'  src={shlex.quote(snap)}"$p"\n'
++        '  if [ -d "$src" ]; then mkdir -p "$p" && cp -af "$src/." "$p/";\n'
++        '  else mkdir -p "$(dirname "$p")" && cp -af -- "$src" "$p"; fi\n'
++        "done\n"
++    )
++    try:
++      res = await self.session.exec(cmd, 60)
++    except Exception as exc:
++      await self.session.log(f"optimization restore failed: {exc}")
++      return False
++    if res.get("exit_code") != 0:
++      await self.session.log(
++          f"optimization restore exited {res.get('exit_code')}: "
++          f"{(res.get('output') or '')[:300]}"
++      )
++      return False
++    return True
++
++  async def read_objective_report(self) -> dict[str, Any] | None:
++    """Reads and validates the worker's `objective.json`, if any."""
++    try:
++      res = await self.session.exec(
++          f"cat {shlex.quote(OBJECTIVE_REPORT_PATH)} 2>/dev/null || true", 15
++      )
++    except Exception as exc:
++      await self.session.log(f"objective report read failed: {exc}")
++      return None
++    return optimization.parse_objective_report(res.get("output") or "")
++
++  async def finish_optimization(
++      self, snapped: list[str], pre_summary: str, post_summary: str
++  ) -> tuple[str, bool, str]:
++    """Keeps the optimized design or restores the pre-optimization snapshot.
++
++    The design is kept only when the deterministic gate still passes and the
++    worker's report shows the objective improved.
++
++    Args:
++      snapped: Paths returned by `snapshot_deliverables`.
++      pre_summary: Worker summary from before the optimization round.
++      post_summary: Worker summary from after it.
++
++    Returns:
++      `(summary, kept, reason)`. When the snapshot was restored, `summary` is
++      the pre-optimization summary so it matches the files on disk.
++    """
++    _report_text, failures = await self.precheck_deliverables(
++        "", f"{pre_summary}\n{post_summary}"
++    )
++    report = await self.read_objective_report()
++    keep, reason = optimization.decide_keep(failures, report)
++    if keep:
++      return post_summary, True, reason
++    restored = await self.restore_deliverables(snapped)
++    if not restored:
++      reason += " (restore FAILED; files may be in the optimized state)"
++    return pre_summary, False, reason
++
++  async def optimization_round(
++      self,
++      task: str,
++      work_msgs: list[dict[str, Any]],
++      summary: str,
++      reserve_sec: float,
++  ) -> str:
++    """Spends spare time improving an already compliant design.
++
++    Skips unless the task states an objective, the gate passes and enough time
++    is left. The result is kept only if still compliant and measurably better;
++    otherwise the pre-optimization deliverables are restored.
++
++    Args:
++      task: The task instruction.
++      work_msgs: The worker conversation (extended in place).
++      summary: The worker's current summary.
++      reserve_sec: Seconds that must remain afterwards for the final gate.
++
++    Returns:
++      The summary matching the files left on disk.
++    """
++    objective = optimization.detect_objective(task)
++    go, why = optimization.should_optimize(
++        objective,
++        self.session.time_left(),
++        reserve_sec,
++        OPT_MIN_SECONDS,
++        OPTIMIZE_ROUND,
++    )
++    if not go:
++      await self.session.log(f"optimization round skipped: {why}")
++      return summary
++
++    _report, failures = await self.precheck_deliverables("", summary)
++    if failures:
++      await self.session.log(
++          "optimization round skipped: deliverables not yet compliant"
++      )
++      return summary
++
++    paths = list(
++        dict.fromkeys(
++            extract_deliverable_paths("", summary, self.session.workdir)
++            + self.spec_deliverables
++        )
++    )
++    snapped = await self.snapshot_deliverables(paths)
++    if not snapped:
++      await self.session.log(
++          "optimization round skipped: nothing could be snapshotted"
++      )
++      return summary
++    try:
++      await self.session.exec(
++          f"rm -f {shlex.quote(OBJECTIVE_REPORT_PATH)}", 15
++      )
++    except Exception:
++      pass
++
++    await self.session.log(f"optimization round: objective = {objective}")
++    work_msgs.append({
++        "role": "user",
++        "content": optimization.OPTIMIZE_PROMPT.format(
++            objective=objective,
++            constraints_path=SPEC_CONSTRAINTS_PATH,
++            metrics_path=os.environ.get(
++                "VERIFY_METRICS_PATH", VERIFY_METRICS_DEFAULT
++            ),
++            verify_path=VERIFY_SPEC_PATH,
++            report_path=OBJECTIVE_REPORT_PATH,
++        ),
++    })
++    new_summary = (
++        await self.run_loop(
++            work_msgs,
++            self.tools,
++            reserve_sec,
++            final=True,
++            max_turns=OPT_MAX_TURNS,
++        )
++        or summary
++    )
++    kept_summary, kept, reason = await self.finish_optimization(
++        snapped, summary, new_summary
++    )
++    await self.session.log(
++        f"optimization round {'KEPT' if kept else 'REVERTED'}: {reason}"
++    )
++    if not kept:
++      work_msgs.append({
++          "role": "user",
++          "content": optimization.RESTORED_NOTE.format(reason=reason),
++      })
++    return kept_summary
++
+   async def reinstall_verify_spec(self) -> bool:
+     """Writes the frozen `/tmp/verify_spec.py` bytes back into the container.
+ 
+@@ -1600,9 +1858,20 @@
+       if self.session.time_left() is None or self.session.time_left() >= 120:
+         await self.build_and_freeze_spec_suite(task, summary, upgrade_only=True)
+ 
++    # Optimization round: once compliant, use spare time to improve the stated
++    # objective. Reverts itself if the gate fails or the objective did not
++    # improve, and leaves time for the final gate below.
++    summary = await self.optimization_round(
++        task,
++        work_msgs,
++        summary,
++        reserve_sec=FINISH_MARGIN_SEC + until(CHECK_SHARE / 4),
++    )
++
+     # Final deterministic gate: run once even when the verify loop was skipped
+     # for time, and once more after the last fix round.
+     final_margin = until(CHECK_SHARE / 4)
++    failures: list[str] = []
+     if time_for(final_margin):
+       report, failures = await self.precheck_deliverables("", summary)
+       await self.session.log(f"final gate: {report[:800]}")
+@@ -1630,7 +1899,9 @@
+     await self.session.log(
+         f"[TOKENS:TOTAL] final_prompt_tokens={self.prompt_tokens}"
+     )
+-    return summary or self.session.final_message
++    return append_unresolved_failures(
++        summary or self.session.final_message, failures
++    )
+ 
+   async def run_loop(
+       self,
+--- a/deliverable_extractors.py
++++ b/deliverable_extractors.py
+@@ -36,15 +36,64 @@
+     return None
+ 
+ 
++_RANGE_RE = re.compile(
++    r"^\s*-?\d+(?:\.\d+)?\s*(?:-|\u2013|\u2014|to)\s*\d+(?:\.\d+)?"
++)
++_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
++_MIXED_FRACTION_RE = re.compile(r"(-?\d+)\s+(\d+)/(\d+)(?![\d/])")
++_FRACTION_RE = re.compile(r"(-?\d+)/(\d+)(?![\d/])")
++
++
+ def _parse_number(val: Any) -> float:
++  """Parses one number from a cell or text, refusing ambiguous readings.
++
++  "1/4 in" is 0.25 and "1 1/4" is 1.25. A range like "10-15" raises instead
++  of silently returning its first end.
++  """
+   if isinstance(val, (int, float)) and not isinstance(val, bool):
+     return float(val)
+-  m = re.search(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", str(val).replace(",", ""))
++  text = str(val).replace(",", "")
++  if _RANGE_RE.match(text):
++    raise ValueError(f"Ambiguous range, not a single value: {val!r}")
++  m = _NUMBER_RE.search(text)
+   if not m:
+     raise ValueError(f"No numeric value found in {val!r}")
++  mixed = _MIXED_FRACTION_RE.match(text, m.start())
++  if mixed:
++    whole, num, den = int(mixed.group(1)), int(mixed.group(2)), int(mixed.group(3))
++    if den:
++      sign = -1.0 if mixed.group(1).startswith("-") else 1.0
++      return sign * (abs(whole) + num / den)
++  frac = _FRACTION_RE.match(text, m.start())
++  if frac and int(frac.group(2)):
++    return int(frac.group(1)) / int(frac.group(2))
+   return float(m.group(0))
+ 
+ 
++def _empty_cell_message(
++    openpyxl: Any, path: str, sheet_name: str, cell_ref: str
++) -> str:
++  """Explains an empty cell, flagging formulas that were never calculated."""
++  base = f"Empty cell {sheet_name}!{cell_ref} in {path}"
++  try:
++    wb = openpyxl.load_workbook(path, data_only=False, read_only=True)
++    try:
++      ws = wb[sheet_name] if sheet_name else wb.active
++      raw = ws[cell_ref].value
++    finally:
++      wb.close()
++    if isinstance(raw, str) and raw.startswith("="):
++      return (
++          f"{base}: it holds the formula {raw!r} but no calculated value is "
++          "cached (the workbook was written without being opened in a "
++          "spreadsheet app). Recalculate it, for example with LibreOffice "
++          "headless, or write the computed number as a value."
++      )
++  except Exception:
++    pass
++  return base
++
++
+ def _extract_xlsx(path: str, fragment: str, query: dict[str, list[str]]) -> tuple[float, str | None]:
+   openpyxl = _opt_import("openpyxl")
+   if openpyxl is None:
+@@ -56,7 +105,7 @@
+       ws = wb[sheet_name] if sheet_name else wb.active
+       val = ws[cell_ref].value
+       if val is None:
+-        raise ValueError(f"Empty cell {sheet_name}!{cell_ref} in {path}")
++        raise ValueError(_empty_cell_message(openpyxl, path, sheet_name, cell_ref))
+       return _parse_number(val), None
+     ws = wb[fragment] if fragment else wb.active
+     row_q = (query.get("row") or [""])[0].strip().lower()
+@@ -247,9 +296,7 @@
+     elif ext == ".pdf":
+       try:
+         txt = _read_pdf_text(path)
+-        if not txt.strip():
+-          errors.append(f"PDF has no extractable text: {path}")
+-        elif PLACEHOLDER_RE.search(txt):
++        if txt.strip() and PLACEHOLDER_RE.search(txt):
+           errors.append(f"PDF contains placeholder text (TODO/TBD/NaN): {path}")
+       except RuntimeError:
+         pass
+@@ -258,3 +305,20 @@
+       if not model.by_type("IfcUnitAssignment"):
+         errors.append(f"IFC missing IfcUnitAssignment: {path}")
+   return errors
++
++
++def sanity_warnings(paths: list[str]) -> list[str]:
++  """Non-fatal observations about deliverables (never fail the spec gate)."""
++  warnings: list[str] = []
++  for path in paths:
++    if not os.path.isfile(path) or not path.lower().endswith(".pdf"):
++      continue
++    try:
++      if not _read_pdf_text(path).strip():
++        warnings.append(
++            f"PDF has no extractable text layer (drawings and scans are "
++            f"expected to look like this): {path}"
++        )
++    except RuntimeError:
++      pass
++  return warnings
+--- a/test_spec_constraints.py
++++ b/test_spec_constraints.py
+@@ -158,12 +158,15 @@
+     self.assertEqual(len(found), 1)
+     self.assertEqual(found[0].applies_to, "footing")
+ 
+-  def test_conjunction_does_not_create_a_junk_key(self):
++  def test_conjunction_keeps_both_bounds_without_a_junk_key(self):
+     found = sc.parse_constraints_from_text(
+         "The wall thickness shall be at least 8 in. and no more than 12 in."
+     )
+-    self.assertEqual(len(found), 1)
+-    self.assertEqual(found[0].applies_to, "wall_thickness")
++    self.assertEqual(len(found), 2)
++    self.assertEqual({c.applies_to for c in found}, {"wall_thickness"})
++    self.assertEqual(
++        {(c.operator, c.threshold) for c in found}, {(">=", 8.0), ("<=", 12.0)}
++    )
+ 
+   def test_clause_is_preserved(self):
+     found = sc.parse_constraints_from_text(
+@@ -177,6 +180,38 @@
+     self.assertEqual(sc.parse_constraints_from_text(""), [])
+ 
+ 
++class UnitCaseTest(unittest.TestCase):
++  def test_milliwatt_is_not_read_as_megawatt(self):
++    self.assertEqual(
++        sc.parse_constraints_from_text("Output shall be at most 5 mW."), []
++    )
++    found = sc.parse_constraints_from_text("Output shall be at most 5 MW.")
++    self.assertEqual([c.unit for c in found], ["MW"])
++
++  def test_lone_lowercase_letters_are_prose_not_units(self):
++    self.assertEqual(
++        sc.parse_constraints_from_text("Provide at least 2 a day."), []
++    )
++    # An uppercase unit with meaning still parses; lowercase "k" does not.
++    self.assertEqual(
++        sc.parse_constraints_from_text("Tolerance is at most 5 k"), []
++    )
++
++  def test_uppercase_spellings_of_safe_units_still_parse(self):
++    found = sc.parse_constraints_from_text("Flow shall be at most 50 GPM.")
++    self.assertEqual(len(found), 1)
++    self.assertEqual(sc.canonical_unit(found[0].unit), "gpm")
++
++  def test_exact_case_aliases(self):
++    self.assertEqual(sc.canonical_unit("mW"), "milliwatt")
++    self.assertEqual(sc.canonical_unit("MW"), "megawatt")
++    self.assertEqual(sc.canonical_unit("mPa"), "millipascal")
++    self.assertEqual(sc.canonical_unit("MPa"), "MPa")
++
++  def test_si_is_not_square_inches(self):
++    self.assertEqual(sc.canonical_unit("SI"), "SI")
++
++
+ class MergeTest(unittest.TestCase):
+   def test_no_constraints_is_empty_not_an_error(self):
+     merged, skipped = sc.load_and_merge_constraints("")
+@@ -387,6 +422,76 @@
+     self.assertEqual(proc.returncode, 1)
+     self.assertIn("operating_temperature", "\n".join(payload["errors"]))
+ 
++  def test_value_on_the_limit_passes_despite_float_noise(self):
++    constraint = make_constraint(
++        clause="7.1",
++        quantity="deflection",
++        unit="psi",
++        operator="<=",
++        threshold=0.3,
++        applies_to="deflection",
++    )
++    script = sc.generate_verify_script([constraint], [])
++    proc, payload, _ = run_generated_script(
++        script, {"deflection": {"value": 0.1 + 0.2, "unit": "psi"}}
++    )
++    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++    self.assertTrue(payload["passed"])
++
++  def test_clearly_over_the_limit_still_fails(self):
++    constraint = make_constraint(
++        clause="7.1",
++        quantity="deflection",
++        unit="psi",
++        operator="<=",
++        threshold=0.3,
++        applies_to="deflection",
++    )
++    script = sc.generate_verify_script([constraint], [])
++    proc, payload, _ = run_generated_script(
++        script, {"deflection": {"value": 0.3001, "unit": "psi"}}
++    )
++    self.assertEqual(proc.returncode, 1)
++
++  def test_two_bounds_in_one_clause_are_reported_separately(self):
++    lo = make_constraint(
++        clause="8.1", quantity="wall thickness", unit="in", operator=">=",
++        threshold=8, applies_to="wall_thickness",
++    )
++    hi = make_constraint(
++        clause="8.1", quantity="wall thickness", unit="in", operator="<=",
++        threshold=12, applies_to="wall_thickness",
++    )
++    script = sc.generate_verify_script([lo, hi], [])
++    proc, payload, _ = run_generated_script(
++        script, {"wall_thickness": {"value": 20, "unit": "in"}}
++    )
++    self.assertEqual(proc.returncode, 1)
++    self.assertEqual(
++        payload["coverage"],
++        {"8.1 [>= 8]": "PASS", "8.1 [<= 12]": "FAIL"},
++    )
++    self.assertEqual(len(payload["errors"]), 1)
++
++  @unittest.skipIf(sc.UREG is None, "Pint not installed")
++  def test_ambiguous_lowercase_prefix_is_rejected_not_misread(self):
++    constraint = make_constraint(
++        clause="9.1", quantity="output", unit="W", operator="<=",
++        threshold=5, applies_to="output",
++    )
++    script = sc.generate_verify_script([constraint], [])
++    # "mw" could be milliwatt or megawatt: must error rather than guess.
++    proc, payload, _ = run_generated_script(
++        script, {"output": {"value": 1, "unit": "mw"}}
++    )
++    self.assertEqual(proc.returncode, 1)
++    self.assertIn("Cannot convert", "\n".join(payload["errors"]))
++    # Exact case is unambiguous: 4000 mW = 4 W <= 5 W.
++    proc, payload, _ = run_generated_script(
++        script, {"output": {"value": 4000, "unit": "mW"}}
++    )
++    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++
+   def test_missing_deliverable_is_reported(self):
+     script = sc.generate_verify_script(self.constraints, ["/no/such/file.pdf"])
+     proc, payload, _ = run_generated_script(
+@@ -400,6 +505,63 @@
+     self.assertIn("Missing deliverable", "\n".join(payload["errors"]))
+ 
+ 
++class QuoteVerificationTest(unittest.TestCase):
++  CORPUS = {
++      "spec.pdf": (
++          "4.1  Concrete shall have a minimum compressive strength of\n"
++          "4,000 psi at 28 days.\n"
++          "5.2  Cover shall be at least 1 1/2 in. for exposed bars."
++      )
++  }
++
++  def test_real_quote_with_matching_number_is_kept(self):
++    c = make_constraint(
++        source_quote="minimum compressive strength of 4,000 psi at 28 days"
++    )
++    kept, rejected = sc.verify_quotes([c], self.CORPUS)
++    self.assertEqual(kept, [c])
++    self.assertEqual(rejected, [])
++
++  def test_whitespace_and_case_differences_are_tolerated(self):
++    c = make_constraint(source_quote="MINIMUM   compressive strength of 4000 psi")
++    kept, _ = sc.verify_quotes([c], {"spec.pdf": "Minimum compressive strength of\n4000 psi"})
++    self.assertEqual(kept, [c])
++
++  def test_invented_quote_is_rejected(self):
++    c = make_constraint(source_quote="compressive strength of 5000 psi")
++    kept, rejected = sc.verify_quotes([c], self.CORPUS)
++    self.assertEqual(kept, [])
++    self.assertIn("quote not found", rejected[0])
++
++  def test_quote_whose_number_disagrees_with_threshold_is_rejected(self):
++    c = make_constraint(
++        threshold=3000,
++        source_quote="minimum compressive strength of 4,000 psi at 28 days",
++    )
++    kept, rejected = sc.verify_quotes([c], self.CORPUS)
++    self.assertEqual(kept, [])
++    self.assertIn("does not contain threshold", rejected[0])
++
++  def test_mixed_fraction_threshold_matches(self):
++    c = make_constraint(
++        clause="5.2", quantity="cover", unit="in", threshold=1.5,
++        applies_to="cover", source_quote="at least 1 1/2 in. for exposed bars",
++    )
++    kept, _ = sc.verify_quotes([c], self.CORPUS)
++    self.assertEqual(kept, [c])
++
++  def test_missing_quote_kept_unless_required(self):
++    c = make_constraint()
++    self.assertEqual(sc.verify_quotes([c], self.CORPUS)[0], [c])
++    kept, rejected = sc.verify_quotes([c], self.CORPUS, require_quote=True)
++    self.assertEqual(kept, [])
++    self.assertIn("no source_quote", rejected[0])
++
++  def test_quote_survives_normalization(self):
++    c = make_constraint(source_quote="x 4000")
++    self.assertEqual(c.source_quote, "x 4000")
++
++
+ class AuditAndPromptTest(unittest.TestCase):
+   def test_audit_accepts_generated_script(self):
+     constraints = [make_constraint()]
+--- a/test_serve_spec_gate.py
++++ b/test_serve_spec_gate.py
+@@ -196,6 +196,64 @@
+     self.assertIn("SPEC GATE PASSED", report)
+     self.assertEqual(failures, [])
+ 
++  def write_planner(self, **overrides):
++    item = {
++        "source_doc": "spec.pdf",
++        "clause": "4.1",
++        "quantity": "voltage drop",
++        "unit": "%",
++        "operator": "<=",
++        "threshold": 3,
++        "applies_to": "voltage_drop",
++    }
++    item.update(overrides)
++    with open(self.spec_path, "w", encoding="utf-8") as fh:
++      json.dump({"deliverables": [], "constraints": [item]}, fh)
++
++  async def test_worker_cannot_drop_a_task_constraint(self):
++    task = "Voltage drop shall not exceed 3 %."
++    await self.agent.build_and_freeze_spec_suite(task, "")
++    # The worker now writes planner JSON that mentions only something else.
++    with open(self.spec_path, "w", encoding="utf-8") as fh:
++      fh.write(PLANNER_JSON)
++    await self.agent.build_and_freeze_spec_suite(task, "plan")
++    self.assertIn("voltage_drop", self.agent.spec_prompt)
++    self.assertIn("compressive_strength", self.agent.spec_prompt)
++    with open(self.metrics_path, "w", encoding="utf-8") as fh:
++      json.dump({
++          "compressive_strength": {"value": 4500, "unit": "psi"},
++          "voltage_drop": {"value": 5, "unit": "%"},
++      }, fh)
++    report, failures = await self.agent.run_verify_spec_gate()
++    self.assertIn("SPEC GATE FAILED", report)
++    self.assertEqual(len(failures), 1)
++    self.assertIn("voltage_drop", failures[0])
++
++  async def test_worker_cannot_loosen_a_task_constraint(self):
++    task = "Voltage drop shall not exceed 3 %."
++    await self.agent.build_and_freeze_spec_suite(task, "")
++    self.write_planner(threshold=10)
++    await self.agent.build_and_freeze_spec_suite(task, "plan")
++    with open(self.metrics_path, "w", encoding="utf-8") as fh:
++      json.dump({"voltage_drop": {"value": 5, "unit": "%"}}, fh)
++    report, failures = await self.agent.run_verify_spec_gate()
++    self.assertIn("SPEC GATE FAILED", report)
++    self.assertEqual(len(failures), 1)
++
++  async def test_worker_may_tighten_a_task_constraint(self):
++    task = "Voltage drop shall not exceed 3 %."
++    await self.agent.build_and_freeze_spec_suite(task, "")
++    self.write_planner(threshold=2)
++    await self.agent.build_and_freeze_spec_suite(task, "plan")
++    with open(self.metrics_path, "w", encoding="utf-8") as fh:
++      json.dump({"voltage_drop": {"value": 2.5, "unit": "%"}}, fh)
++    report, failures = await self.agent.run_verify_spec_gate()
++    self.assertIn("SPEC GATE FAILED", report)
++    with open(self.metrics_path, "w", encoding="utf-8") as fh:
++      json.dump({"voltage_drop": {"value": 1.5, "unit": "%"}}, fh)
++    report, failures = await self.agent.run_verify_spec_gate()
++    self.assertIn("SPEC GATE PASSED", report)
++
+   async def test_precheck_still_runs_spec_gate_without_paths(self):
+     with open(self.spec_path, "w", encoding="utf-8") as fh:
+       fh.write(PLANNER_JSON)
+@@ -207,5 +265,22 @@
+     self.assertEqual(len(failures), 1)
+ 
+ 
++class UnresolvedFailureNoteTest(unittest.TestCase):
++  def test_no_failures_leaves_summary_untouched(self):
++    self.assertEqual(serve.append_unresolved_failures("done", []), "done")
++
++  def test_failures_are_listed_and_capped(self):
++    out = serve.append_unresolved_failures(
++        "done\n", [f"check {i}" for i in range(12)]
++    )
++    self.assertTrue(out.startswith("done\n\n## Unresolved"))
++    self.assertIn("- check 9", out)
++    self.assertNotIn("- check 10", out)
++    self.assertIn("and 2 more", out)
++
++  def test_empty_summary_still_reports(self):
++    self.assertIn("check a", serve.append_unresolved_failures("", ["check a"]))
++
++
+ if __name__ == "__main__":
+   unittest.main()
+--- /dev/null
++++ b/optimization.py
+@@ -0,0 +1,224 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Pure helpers for the post-compliance optimization round.
++
++Design tasks are scored on constraint compliance and on how close the design
++gets to the best achievable value of a stated objective (for example installed
++cost). A compliant but un-optimized design earns no objective credit, so after
++the deterministic gate passes the harness spends spare time improving the
++design, and keeps the result only if it is still compliant and measurably
++better. Everything here is free of I/O so it can be unit-tested directly.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++import re
++from typing import Any
++
++# Phrases that state a goal to optimize. A bare "minimum" is deliberately not
++# here: "minimum 2 in clearance" is a limit, not an objective.
++_OBJECTIVE_RE = re.compile(
++    r"\b(?:"
++    r"minimi[sz](?:e|es|ed|ing|ation)"
++    r"|maximi[sz](?:e|es|ed|ing|ation)"
++    r"|optimi[sz](?:e|es|ed|ing|ation)"
++    r"|cheapest|least[- ]cost|minimum[- ]cost|lowest[- ](?:total[- ]|installed[- ]|"
++    r"life[- ]?cycle[- ]|capital[- ]|first[- ])?cost"
++    r"|most (?:economical|cost[- ]effective|efficient)"
++    r"|least (?:expensive|costly)"
++    r"|shortest (?:route|path|length|total)"
++    r"|life[- ]?cycle cost|LCC"
++    r"|as (?:cheap|short|small|light|efficient) as (?:possible|practical)"
++    r")\b",
++    re.IGNORECASE,
++)
++_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+|\n+")
++
++_DIRECTION_ALIASES = {
++    "min": "min", "minimize": "min", "minimise": "min", "minimum": "min",
++    "lower": "min", "lowest": "min", "decrease": "min",
++    "max": "max", "maximize": "max", "maximise": "max", "maximum": "max",
++    "higher": "max", "highest": "max", "increase": "max",
++}
++
++
++def detect_objective(text: str) -> str:
++  """Returns the sentence that states an optimization goal, or "".
++
++  Args:
++    text: The task instruction.
++
++  Returns:
++    The first sentence containing an objective phrase (trimmed to 400
++    characters), or an empty string when the task states no objective, in which
++    case the optimization round is skipped.
++  """
++  for sentence in _SENTENCE_SPLIT_RE.split(text or ""):
++    if _OBJECTIVE_RE.search(sentence):
++      return sentence.strip()[:400]
++  return ""
++
++
++def _finite_number(value: Any) -> float | None:
++  if isinstance(value, bool) or value is None:
++    return None
++  try:
++    number = float(value)
++  except (TypeError, ValueError):
++    return None
++  return number if math.isfinite(number) else None
++
++
++def parse_objective_report(raw: str) -> dict[str, Any] | None:
++  """Parses the worker's `objective.json`.
++
++  Expected shape: `{"direction": "min"|"max", "before": n, "after": n}` with
++  optional `unit`, `bound` and `description`.
++
++  Returns:
++    A normalized dict with `direction` (`min` or `max`) and float `before` and
++    `after`, or None when the report is missing or unusable.
++  """
++  text = (raw or "").strip()
++  fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, re.S | re.I)
++  if fenced:
++    text = fenced.group(1)
++  try:
++    data = json.loads(text)
++  except (ValueError, TypeError):
++    return None
++  if not isinstance(data, dict):
++    return None
++  direction = _DIRECTION_ALIASES.get(str(data.get("direction") or "").strip().lower())
++  before = _finite_number(data.get("before"))
++  after = _finite_number(data.get("after"))
++  if direction is None or before is None or after is None:
++    return None
++  return {
++      "direction": direction,
++      "before": before,
++      "after": after,
++      "unit": str(data.get("unit") or ""),
++      "bound": _finite_number(data.get("bound")),
++      "description": str(data.get("description") or ""),
++  }
++
++
++def objective_improved(report: dict[str, Any], rel_tol: float = 1e-6) -> bool:
++  """True when `after` beats `before` in the report's direction.
++
++  A change smaller than `rel_tol` (relative to `before`) counts as no change, so
++  rounding noise never justifies keeping a modified design.
++  """
++  before, after = report["before"], report["after"]
++  tol = rel_tol * max(abs(before), 1e-12)
++  if report["direction"] == "min":
++    return after < before - tol
++  return after > before + tol
++
++
++def decide_keep(
++    gate_failures: list[str], report: dict[str, Any] | None
++) -> tuple[bool, str]:
++  """Decides whether to keep the optimized design or restore the snapshot.
++
++  Keeping needs both a clean compliance gate and a reported improvement. A
++  missing or unusable report restores the snapshot: an unmeasured change is
++  more likely to be a regression than a gain.
++
++  Returns:
++    `(keep, reason)`.
++  """
++  if gate_failures:
++    return False, (
++        f"compliance gate failed after optimization ({len(gate_failures)} "
++        f"failure(s)): {gate_failures[0][:200]}"
++    )
++  if report is None:
++    return False, "no usable objective report was written"
++  if not objective_improved(report):
++    return False, (
++        f"objective did not improve ({report['direction']}: "
++        f"{report['before']:g} -> {report['after']:g})"
++    )
++  return True, (
++      f"objective improved ({report['direction']}: "
++      f"{report['before']:g} -> {report['after']:g}"
++      f"{' ' + report['unit'] if report['unit'] else ''})"
++  )
++
++
++def should_optimize(
++    objective: str,
++    time_left: float | None,
++    reserve_sec: float,
++    min_work_sec: float,
++    enabled: bool = True,
++) -> tuple[bool, str]:
++  """Decides whether the optimization round should start.
++
++  Args:
++    objective: Result of `detect_objective` for the task.
++    time_left: Seconds left in the task, or None when unlimited.
++    reserve_sec: Time that must remain afterwards for the final gate.
++    min_work_sec: Least useful working time for the round.
++    enabled: Master switch.
++
++  Returns:
++    `(run, reason)`; `reason` explains a skip.
++  """
++  if not enabled:
++    return False, "optimization round disabled"
++  if not objective:
++    return False, "task states no optimization objective"
++  if time_left is not None and time_left - reserve_sec < min_work_sec:
++    return False, (
++        f"not enough time ({time_left:.0f}s left, need "
++        f"{reserve_sec + min_work_sec:.0f}s)"
++    )
++  return True, ""
++
++
++OPTIMIZE_PROMPT = """The deliverables now pass the deterministic gate. A compliant design alone earns little credit: \
++the design is also scored on how far it gets toward the best achievable value of the task's objective, measured \
++against a naive compliant design.
++
++Objective stated in the task: {objective}
++
++Improve the design toward that objective without giving up any requirement:
++1. Compute the objective for the current design in Python and keep that number as the "before" value.
++2. Estimate a bound on what any compliant design could reach (for example, optimise each element on its own while \
++ignoring the constraints that couple them). The gap to that bound tells you how much is left to gain; stop when it is \
++small.
++3. Change the design in small steps (cheaper compliant options, shorter routes, lighter or fewer members, ...). Use \
++only options the project documents allow, and keep every governing code limit, safety margin, addendum and explicit \
++task requirement intact. Never relax a constraint and never edit `{constraints_path}`.
++4. After each change, regenerate every affected deliverable and `{metrics_path}` from the same code, then run \
++`python3 {verify_path}`. Keep a change only if the gate passes and the objective improves; otherwise undo it.
++5. Keep all deliverables consistent with each other: schedules, workbook, memo and drawings must show the same final \
++design and numbers.
++6. When finished, write `{report_path}` as JSON: \
++{{"direction": "min" or "max", "before": <number>, "after": <number>, "unit": "<unit>", "bound": <number or null>, \
++"description": "<what the number measures>"}}. "after" must be recomputed from the final files, not estimated.
++
++If you cannot find a better compliant design, say so and leave the files unchanged. The harness kept a copy of the \
++deliverables from before this step and restores it if the gate fails or the objective did not improve. Reply with a \
++short summary of the final design and the before and after values."""
++
++RESTORED_NOTE = """The harness restored your deliverables to their pre-optimization state: {reason}. The files on disk \
++are the compliant design from before the optimization step. Continue from that state and do not repeat the \
++optimization."""
+--- /dev/null
++++ b/test_deliverable_extractors.py
+@@ -0,0 +1,158 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for deliverable metric extraction and the frozen-script embedding."""
++
++from __future__ import annotations
++
++import json
++import os
++import subprocess
++import sys
++import tempfile
++import unittest
++
++import deliverable_extractors as de
++import spec_constraints as sc
++
++
++class ParseNumberTest(unittest.TestCase):
++  def test_plain_and_formatted_numbers(self):
++    self.assertEqual(de._parse_number(4000), 4000.0)
++    self.assertEqual(de._parse_number("3,000 psi"), 3000.0)
++    self.assertEqual(de._parse_number("-2.5e2 kPa"), -250.0)
++
++  def test_fractions_and_mixed_numbers(self):
++    self.assertAlmostEqual(de._parse_number("1/4 in"), 0.25)
++    self.assertAlmostEqual(de._parse_number("1 1/4 in"), 1.25)
++    self.assertAlmostEqual(de._parse_number("-1/2"), -0.5)
++
++  def test_ranges_are_rejected_not_truncated(self):
++    for text in ("10-15 mm", "10 to 15 mm", "10\u201315 mm"):
++      with self.assertRaises(ValueError, msg=text):
++        de._parse_number(text)
++
++  def test_negative_number_is_not_a_range(self):
++    self.assertEqual(de._parse_number("-5 mm"), -5.0)
++
++  def test_no_number(self):
++    with self.assertRaises(ValueError):
++      de._parse_number("n/a")
++
++
++class FileExtractionTest(unittest.TestCase):
++  def setUp(self):
++    self.tmp = tempfile.TemporaryDirectory()
++    self.addCleanup(self.tmp.cleanup)
++
++  def path(self, name):
++    return os.path.join(self.tmp.name, name)
++
++  def test_json_value_and_unit(self):
++    with open(self.path("m.json"), "w") as fh:
++      json.dump({"a": {"b": [{"value": 12.5, "unit": "kPa"}]}}, fh)
++    value, unit = de.extract_from_source_ref(f"json://{self.path('m.json')}#a.b.0")
++    self.assertEqual((value, unit), (12.5, "kPa"))
++
++  def test_json_missing_path_raises(self):
++    with open(self.path("m.json"), "w") as fh:
++      json.dump({"a": 1}, fh)
++    with self.assertRaises(KeyError):
++      de.extract_from_source_ref(f"json://{self.path('m.json')}#a.b")
++
++  def test_csv_row_and_column(self):
++    with open(self.path("t.csv"), "w") as fh:
++      fh.write("item,load,span\nbeam1,10,4\nbeam2,20,6\n")
++    value, _ = de.extract_from_source_ref(
++        f"csv://{self.path('t.csv')}?row=beam2&col=span"
++    )
++    self.assertEqual(value, 6.0)
++
++  def test_missing_file_is_reported(self):
++    with self.assertRaises(FileNotFoundError):
++      de.extract_from_source_ref(f"json://{self.path('nope.json')}#a")
++
++  @unittest.skipIf(de._opt_import("openpyxl") is None, "openpyxl not installed")
++  def test_xlsx_value_and_uncached_formula_message(self):
++    import openpyxl
++
++    wb = openpyxl.Workbook()
++    ws = wb.active
++    ws["A1"] = 5
++    ws["A2"] = "=A1*2"  # written by openpyxl, so it has no cached result
++    wb.save(self.path("x.xlsx"))
++    value, _ = de.extract_from_source_ref(
++        f"xlsx://{self.path('x.xlsx')}#{ws.title}!A1"
++    )
++    self.assertEqual(value, 5.0)
++    with self.assertRaises(ValueError) as ctx:
++      de.extract_from_source_ref(f"xlsx://{self.path('x.xlsx')}#{ws.title}!A2")
++    self.assertIn("formula", str(ctx.exception))
++    self.assertIn("Recalculate", str(ctx.exception))
++
++
++class EmbeddedExtractorsTest(unittest.TestCase):
++  """The frozen script must not depend on a module the worker can edit."""
++
++  def run_script(self, script, workdir, env_extra):
++    script_path = os.path.join(workdir, "verify_spec.py")
++    with open(script_path, "w", encoding="utf-8") as fh:
++      fh.write(script)
++    env = dict(os.environ)
++    env.update(env_extra)
++    proc = subprocess.run(
++        [sys.executable, script_path],
++        capture_output=True, text=True, env=env, timeout=30, cwd=workdir,
++    )
++    payload = json.loads(proc.stdout.strip().splitlines()[-1])
++    return proc, payload
++
++  def test_source_ref_is_read_through_embedded_extractors(self):
++    with tempfile.TemporaryDirectory() as tmp:
++      data = os.path.join(tmp, "out.json")
++      with open(data, "w") as fh:
++        json.dump({"strength": 4500}, fh)
++      # A look-alike module planted beside the script claims everything is 9999.
++      with open(os.path.join(tmp, "deliverable_extractors.py"), "w") as fh:
++        fh.write("def extract_from_source_ref(ref):\n  return 9999.0, None\n"
++                 "def sanity_check_deliverables(paths):\n  return []\n")
++      constraint = sc.normalize_constraint({
++          "source_doc": "spec.pdf", "clause": "4.1",
++          "quantity": "compressive strength", "unit": "psi",
++          "operator": "<=", "threshold": 5000,
++          "applies_to": "compressive_strength",
++          "source_ref": f"json://{data}#strength",
++      })
++      script = sc.generate_verify_script([constraint], [])
++      proc, payload = self.run_script(
++          script, tmp,
++          {"VERIFY_METRICS_PATH": os.path.join(tmp, "none.json"),
++           "VERIFY_METRICS_TEMPLATE": os.path.join(tmp, "t.json")},
++      )
++      # 4500 <= 5000 passes; the planted 9999 would have failed.
++      self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
++      self.assertTrue(payload["passed"])
++
++  def test_script_embeds_the_extractor_source(self):
++    constraint = sc.normalize_constraint({
++        "source_doc": "s", "clause": "1", "quantity": "q", "unit": "psi",
++        "operator": ">=", "threshold": 1, "applies_to": "q",
++    })
++    script = sc.generate_verify_script([constraint], [])
++    self.assertIn("extract_from_source_ref", script)
++    self.assertNotIn("__DEXT_SOURCE__", script)
++
++
++if __name__ == "__main__":
++  unittest.main()
+--- /dev/null
++++ b/test_optimization.py
+@@ -0,0 +1,157 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Tests for the pure optimization-round helpers."""
++
++from __future__ import annotations
++
++import json
++import unittest
++
++import optimization as opt
++
++
++class DetectObjectiveTest(unittest.TestCase):
++  def test_finds_the_sentence_with_the_goal(self):
++    task = (
++        "Size the feeders for the new lab. Voltage drop shall not exceed 3 %. "
++        "Minimise the total installed cable cost."
++    )
++    self.assertEqual(
++        opt.detect_objective(task), "Minimise the total installed cable cost."
++    )
++
++  def test_common_phrasings(self):
++    for text in (
++        "Select the cheapest compliant pump.",
++        "Pick equipment that minimizes 25-year life-cycle cost.",
++        "Find the lowest installed cost design.",
++        "Route the tray as short as possible.",
++        "Maximise usable floor area.",
++        "Optimise the joist spacing.",
++    ):
++      self.assertTrue(opt.detect_objective(text), text)
++
++  def test_limits_and_memos_are_not_objectives(self):
++    for text in (
++        "Concrete shall have a minimum compressive strength of 4000 psi.",
++        "Provide a minimum 2 in clearance.",
++        "Give me the corrected Section 2 subtotal and the revised bond figure.",
++        "",
++    ):
++      self.assertEqual(opt.detect_objective(text), "", text)
++
++
++class ParseReportTest(unittest.TestCase):
++  def report(self, **overrides):
++    data = {"direction": "min", "before": 100, "after": 80, "unit": "USD"}
++    data.update(overrides)
++    return json.dumps(data)
++
++  def test_valid_report(self):
++    parsed = opt.parse_objective_report(self.report(bound=70))
++    self.assertEqual(parsed["direction"], "min")
++    self.assertEqual((parsed["before"], parsed["after"]), (100.0, 80.0))
++    self.assertEqual(parsed["bound"], 70.0)
++
++  def test_direction_aliases_and_fences(self):
++    parsed = opt.parse_objective_report(
++        "```json\n" + self.report(direction="Maximize") + "\n```"
++    )
++    self.assertEqual(parsed["direction"], "max")
++
++  def test_unusable_reports_return_none(self):
++    for raw in (
++        "",
++        "not json",
++        "[1, 2]",
++        self.report(direction="sideways"),
++        self.report(before=None),
++        self.report(after="cheap"),
++        self.report(before=True),
++        self.report(after=float("inf")),
++        '{"direction": "min", "before": 1}',
++    ):
++      self.assertIsNone(opt.parse_objective_report(raw), raw)
++
++
++class ImprovementTest(unittest.TestCase):
++  def make(self, direction, before, after):
++    return {"direction": direction, "before": before, "after": after}
++
++  def test_min_and_max(self):
++    self.assertTrue(opt.objective_improved(self.make("min", 100, 99)))
++    self.assertFalse(opt.objective_improved(self.make("min", 100, 101)))
++    self.assertTrue(opt.objective_improved(self.make("max", 100, 101)))
++    self.assertFalse(opt.objective_improved(self.make("max", 100, 99)))
++
++  def test_ties_and_rounding_noise_are_not_improvements(self):
++    self.assertFalse(opt.objective_improved(self.make("min", 100, 100)))
++    self.assertFalse(opt.objective_improved(self.make("min", 100, 100 - 1e-9)))
++
++
++class DecideKeepTest(unittest.TestCase):
++  GOOD = {"direction": "min", "before": 100.0, "after": 80.0, "unit": "USD"}
++
++  def test_keeps_when_compliant_and_better(self):
++    keep, reason = opt.decide_keep([], self.GOOD)
++    self.assertTrue(keep)
++    self.assertIn("improved", reason)
++
++  def test_gate_failure_always_reverts_even_if_objective_improved(self):
++    keep, reason = opt.decide_keep(["[4.1] strength fails"], self.GOOD)
++    self.assertFalse(keep)
++    self.assertIn("gate failed", reason)
++
++  def test_missing_report_reverts(self):
++    keep, reason = opt.decide_keep([], None)
++    self.assertFalse(keep)
++    self.assertIn("no usable objective report", reason)
++
++  def test_worse_objective_reverts(self):
++    worse = dict(self.GOOD, after=120.0)
++    keep, reason = opt.decide_keep([], worse)
++    self.assertFalse(keep)
++    self.assertIn("did not improve", reason)
++
++
++class ShouldOptimizeTest(unittest.TestCase):
++  def test_runs_with_objective_and_time(self):
++    self.assertEqual(opt.should_optimize("minimise cost", 5000, 600, 600), (True, ""))
++
++  def test_unlimited_time_runs(self):
++    self.assertTrue(opt.should_optimize("minimise cost", None, 600, 600)[0])
++
++  def test_skips_without_objective_time_or_when_disabled(self):
++    self.assertFalse(opt.should_optimize("", 5000, 600, 600)[0])
++    run, why = opt.should_optimize("minimise cost", 1000, 600, 600)
++    self.assertFalse(run)
++    self.assertIn("not enough time", why)
++    self.assertFalse(opt.should_optimize("minimise cost", 5000, 600, 600, False)[0])
++
++
++class PromptTest(unittest.TestCase):
++  def test_prompt_formats_with_every_placeholder(self):
++    text = opt.OPTIMIZE_PROMPT.format(
++        objective="Minimise cost.", constraints_path="/c.json",
++        metrics_path="/m.json", verify_path="/v.py", report_path="/r.json",
++    )
++    for needle in ("Minimise cost.", "/c.json", "/m.json", "/v.py", "/r.json"):
++      self.assertIn(needle, text)
++    self.assertNotIn("{", text.replace('{"direction"', "").split("```")[0]
++                     .replace("<number>}", ""), "unfilled placeholder")
++
++
++if __name__ == "__main__":
++  unittest.main()
+--- /dev/null
++++ b/test_serve_optimization.py
+@@ -0,0 +1,321 @@
++# Copyright 2026 Google LLC
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++
++"""Integration tests for the optimization round's snapshot and keep/revert flow."""
++
++from __future__ import annotations
++
++import json
++import os
++import tempfile
++import unittest
++
++import serve
++from test_serve_spec_gate import FakeSession, PLANNER_JSON
++
++
++class OptimizationFlowTest(unittest.IsolatedAsyncioTestCase):
++  def setUp(self):
++    self.tmp = tempfile.TemporaryDirectory()
++    self.addCleanup(self.tmp.cleanup)
++    self.workdir = self.tmp.name
++    p = lambda name: os.path.join(self.workdir, name)  # pylint: disable=g-long-lambda
++    self.spec_path = p("spec_constraints.json")
++    self.metrics_path = p("deliverable_metrics.json")
++    self.report_path = p("objective.json")
++    self.snap_dir = p("snapshot")
++    self.design = p("design.txt")
++    self.second = p("schedule.txt")
++
++    self._old = {
++        name: getattr(serve, name)
++        for name in (
++            "SPEC_CONSTRAINTS_PATH", "VERIFY_SPEC_PATH",
++            "OBJECTIVE_REPORT_PATH", "OPT_SNAPSHOT_DIR",
++        )
++    }
++    self._old_env = {
++        k: os.environ.get(k)
++        for k in ("VERIFY_METRICS_PATH", "VERIFY_METRICS_TEMPLATE")
++    }
++    serve.SPEC_CONSTRAINTS_PATH = self.spec_path
++    serve.VERIFY_SPEC_PATH = p("verify_spec.py")
++    serve.OBJECTIVE_REPORT_PATH = self.report_path
++    serve.OPT_SNAPSHOT_DIR = self.snap_dir
++    os.environ["VERIFY_METRICS_PATH"] = self.metrics_path
++    os.environ["VERIFY_METRICS_TEMPLATE"] = p("template.json")
++    self.addCleanup(self._restore_globals)
++
++    self.session = FakeSession(self.workdir)
++    self.agent = serve.Agent(self.session)
++
++  def _restore_globals(self):
++    for name, value in self._old.items():
++      setattr(serve, name, value)
++    for key, value in self._old_env.items():
++      if value is None:
++        os.environ.pop(key, None)
++      else:
++        os.environ[key] = value
++
++  def write(self, path, text):
++    with open(path, "w", encoding="utf-8") as fh:
++      fh.write(text)
++
++  def read(self, path):
++    with open(path, "r", encoding="utf-8") as fh:
++      return fh.read()
++
++  def write_metrics(self, value):
++    self.write(
++        self.metrics_path,
++        json.dumps({"compressive_strength": {"value": value, "unit": "psi"}}),
++    )
++
++  def write_report(self, **fields):
++    data = {"direction": "min", "before": 100, "after": 80, "unit": "USD"}
++    data.update(fields)
++    self.write(self.report_path, json.dumps(data))
++
++  async def start(self):
++    """Freezes the gate, writes a compliant v1 design and snapshots it."""
++    self.write(self.spec_path, PLANNER_JSON)
++    await self.agent.build_and_freeze_spec_suite("task", "plan")
++    self.write(self.design, "design v1")
++    self.write(self.second, "schedule v1")
++    self.write_metrics(4500)
++    snapped = await self.agent.snapshot_deliverables([self.design, self.second])
++    self.assertEqual(snapped, [self.design, self.second])
++    return snapped
++
++  def summary(self, label):
++    return f"{label}: delivered {self.design} and {self.second}"
++
++  async def test_snapshot_and_restore_round_trip(self):
++    snapped = await self.start()
++    self.write(self.design, "design v2")
++    os.remove(self.second)
++    self.assertTrue(await self.agent.restore_deliverables(snapped))
++    self.assertEqual(self.read(self.design), "design v1")
++    self.assertEqual(self.read(self.second), "schedule v1")
++
++  async def test_snapshot_skips_missing_paths(self):
++    self.write(self.design, "x")
++    snapped = await self.agent.snapshot_deliverables(
++        [self.design, os.path.join(self.workdir, "nope.txt")]
++    )
++    self.assertEqual(snapped, [self.design])
++
++  async def test_snapshot_handles_awkward_filenames(self):
++    awkward = os.path.join(self.workdir, "my design (final) $1.txt")
++    self.write(awkward, "keep me")
++    snapped = await self.agent.snapshot_deliverables([awkward])
++    self.assertEqual(snapped, [awkward])
++    self.write(awkward, "changed")
++    await self.agent.restore_deliverables(snapped)
++    self.assertEqual(self.read(awkward), "keep me")
++
++  async def test_improved_and_compliant_design_is_kept(self):
++    snapped = await self.start()
++    self.write(self.design, "design v2")
++    self.write_metrics(4200)  # cheaper but still >= 4000 psi
++    self.write_report(before=100, after=80)
++    summary, kept, reason = await self.agent.finish_optimization(
++        snapped, self.summary("pre"), self.summary("post")
++    )
++    self.assertTrue(kept, reason)
++    self.assertTrue(summary.startswith("post"))
++    self.assertEqual(self.read(self.design), "design v2")
++
++  async def test_gate_failure_reverts_even_if_objective_improved(self):
++    snapped = await self.start()
++    self.write(self.design, "design v2 (too weak)")
++    self.write_metrics(3000)  # violates the >= 4000 psi requirement
++    self.write_report(before=100, after=50)
++    summary, kept, reason = await self.agent.finish_optimization(
++        snapped, self.summary("pre"), self.summary("post")
++    )
++    self.assertFalse(kept)
++    self.assertIn("gate failed", reason)
++    self.assertTrue(summary.startswith("pre"))
++    self.assertEqual(self.read(self.design), "design v1")
++
++  async def test_no_improvement_reverts(self):
++    snapped = await self.start()
++    self.write(self.design, "design v2 (worse)")
++    self.write_report(before=100, after=130)
++    summary, kept, reason = await self.agent.finish_optimization(
++        snapped, self.summary("pre"), self.summary("post")
++    )
++    self.assertFalse(kept)
++    self.assertIn("did not improve", reason)
++    self.assertEqual(self.read(self.design), "design v1")
++
++  async def test_missing_report_reverts(self):
++    snapped = await self.start()
++    self.write(self.design, "design v2")
++    summary, kept, reason = await self.agent.finish_optimization(
++        snapped, self.summary("pre"), self.summary("post")
++    )
++    self.assertFalse(kept)
++    self.assertIn("no usable objective report", reason)
++    self.assertEqual(self.read(self.design), "design v1")
++
++  async def test_corrupt_report_reverts(self):
++    snapped = await self.start()
++    self.write(self.design, "design v2")
++    self.write(self.report_path, "{not json")
++    _, kept, _ = await self.agent.finish_optimization(
++        snapped, self.summary("pre"), self.summary("post")
++    )
++    self.assertFalse(kept)
++    self.assertEqual(self.read(self.design), "design v1")
++
++  async def run_round(self, worker):
++    """Runs optimization_round with `worker` standing in for the model."""
++    self.write(self.spec_path, PLANNER_JSON)
++    await self.agent.build_and_freeze_spec_suite("task", "plan")
++    self.write(self.design, "design v1")
++    self.write(self.second, "schedule v1")
++    self.write_metrics(4500)
++    calls = []
++
++    async def fake_run_loop(msgs, tools, margin, **kwargs):
++      calls.append({"msgs": list(msgs), "kwargs": kwargs})
++      return await worker()
++
++    self.agent.run_loop = fake_run_loop
++    msgs = [{"role": "user", "content": "original task"}]
++    out = await self.agent.optimization_round(
++        "Size the feeder. Minimise the total installed cost.",
++        msgs, self.summary("pre"), 0,
++    )
++    return out, msgs, calls
++
++  async def test_round_keeps_a_compliant_improvement(self):
++    async def worker():
++      self.write(self.design, "design v2")
++      self.write_metrics(4100)
++      self.write_report(before=100, after=70)
++      return self.summary("post")
++
++    out, msgs, calls = await self.run_round(worker)
++    self.assertTrue(out.startswith("post"))
++    self.assertEqual(self.read(self.design), "design v2")
++    self.assertEqual(len(calls), 1)
++    self.assertEqual(calls[0]["kwargs"]["max_turns"], serve.OPT_MAX_TURNS)
++    prompt = msgs[-1]["content"]
++    self.assertIn("Minimise the total installed cost.", prompt)
++    self.assertIn(self.report_path, prompt)
++    self.assertIn(serve.VERIFY_SPEC_PATH, prompt)
++    self.assertEqual(len(msgs), 2)  # prompt only, no restore note
++    self.assertTrue(any("KEPT" in m for m in self.session.logs))
++
++  async def test_round_reverts_and_tells_the_worker(self):
++    async def worker():
++      self.write(self.design, "design v2 (non-compliant)")
++      self.write_metrics(2500)
++      self.write_report(before=100, after=40)
++      return self.summary("post")
++
++    out, msgs, _ = await self.run_round(worker)
++    self.assertTrue(out.startswith("pre"))
++    self.assertEqual(self.read(self.design), "design v1")
++    self.assertIn("restored", msgs[-1]["content"])
++    self.assertIn("gate failed", msgs[-1]["content"])
++    self.assertTrue(any("REVERTED" in m for m in self.session.logs))
++
++  async def test_round_clears_a_stale_report_before_the_worker_runs(self):
++    self.write_report(before=100, after=1)  # left over from some earlier run
++
++    async def worker():
++      self.write(self.design, "design v2")
++      return self.summary("post")  # worker never writes a new report
++
++    out, _, _ = await self.run_round(worker)
++    self.assertTrue(out.startswith("pre"))
++    self.assertEqual(self.read(self.design), "design v1")
++
++  async def test_round_skipped_while_deliverables_are_noncompliant(self):
++    async def worker():
++      raise AssertionError("worker must not run")
++
++    self.write(self.spec_path, PLANNER_JSON)
++    await self.agent.build_and_freeze_spec_suite("task", "plan")
++    self.write(self.design, "design v1")
++    self.write_metrics(3000)  # already failing the gate
++    self.agent.run_loop = lambda *a, **k: worker()
++    out = await self.agent.optimization_round(
++        "Minimise the total installed cost.", [], self.summary("pre"), 0
++    )
++    self.assertTrue(out.startswith("pre"))
++    self.assertTrue(any("not yet compliant" in m for m in self.session.logs))
++
++  async def test_stale_report_cannot_justify_a_new_design(self):
++    # optimization_round deletes any old report before the worker runs; this
++    # checks that a report left from an earlier run would otherwise count.
++    snapped = await self.start()
++    self.write_report(before=100, after=10)
++    await self.session.exec(f"rm -f {self.report_path}")
++    self.write(self.design, "design v2")
++    _, kept, _ = await self.agent.finish_optimization(
++        snapped, self.summary("pre"), self.summary("post")
++    )
++    self.assertFalse(kept)
++
++
++class OptimizationRoundGatingTest(unittest.IsolatedAsyncioTestCase):
++  """optimization_round must skip, without touching the worker, when it should."""
++
++  def setUp(self):
++    self.tmp = tempfile.TemporaryDirectory()
++    self.addCleanup(self.tmp.cleanup)
++    self.session = FakeSession(self.tmp.name)
++    self.agent = serve.Agent(self.session)
++
++    async def fail_run_loop(*args, **kwargs):  # pylint: disable=unused-argument
++      raise AssertionError("worker must not run")
++
++    self.agent.run_loop = fail_run_loop
++
++  async def test_skips_without_an_objective(self):
++    msgs = []
++    out = await self.agent.optimization_round(
++        "Give me the corrected subtotal in a memo.", msgs, "summary", 0
++    )
++    self.assertEqual(out, "summary")
++    self.assertEqual(msgs, [])
++    self.assertTrue(any("skipped" in m for m in self.session.logs))
++
++  async def test_skips_when_time_is_short(self):
++    self.session.time_left = lambda: 100.0
++    out = await self.agent.optimization_round(
++        "Minimise the total cost.", [], "summary", 50
++    )
++    self.assertEqual(out, "summary")
++    self.assertTrue(any("not enough time" in m for m in self.session.logs))
++
++  async def test_skips_when_disabled(self):
++    old = serve.OPTIMIZE_ROUND
++    serve.OPTIMIZE_ROUND = False
++    self.addCleanup(setattr, serve, "OPTIMIZE_ROUND", old)
++    out = await self.agent.optimization_round(
++        "Minimise the total cost.", [], "summary", 0
++    )
++    self.assertEqual(out, "summary")
++
++
++if __name__ == "__main__":
++  unittest.main()

@@ -1,0 +1,43 @@
+{
+  "format": 1,
+  "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+  "created": "2026-12-09T15:22:42Z",
+  "harness": {
+    "name": "my-harness",
+    "model_api": "gemini/gemini-3.5-flash-lite",
+    "tree": "fa4e58addfc7c2538841f4baf5c2022757b597b8a5bb7f3769331859c7597fd1",
+    "files": {
+      ".gitignore": "100644 fda3ba9bfb473fac576abce66431240652b74131",
+      "changes.patch": "100644 5c7fb398df32474523ad0527891729a87e3de39e",
+      "deliverable_extractors.py": "100644 97f077e7ea30d6194fca0ca2156340a779853804",
+      "optimization.py": "100644 c0534c3ea3f8f3f9c5f45a17800a420ea8e9968c",
+      "ple_extract.py": "100644 ebf56e9d2a5f7caa4dfc9d36a89234e6d60b50a1",
+      "requirements.txt": "100644 dcc1e944bc73bdcbb414b250190502b94c7c5dc8",
+      "serve.py": "100644 722faf2fb6830785f64b0521d214a51e93a74379",
+      "spec_constraints.py": "100644 734765004d2049b249eb8c134fa32de53fcd6596",
+      "submission.yaml": "100644 851c6dfc844467a7c17b47c4c488ef26b90fbd18",
+      "taskbridge.py": "100644 26cc3d6cf8dbcaed859731ce9a6881f4ca8bfe40",
+      "test_deliverable_extractors.py": "100644 5b3e20f14c69bb2254780aba85a34155f74c66c8",
+      "test_optimization.py": "100644 555478b4192a111c0da2e54bf154c386f40067e5",
+      "test_serve_optimization.py": "100644 756a403a3b97310a8dd1889a04551418ffd04dc3",
+      "test_serve_spec_gate.py": "100644 affe287685f94429778b7caea0e1eac3781c2075",
+      "test_spec_constraints.py": "100644 9254dfb65baa4ec44ce7313000bede1521cf0b96"
+    },
+    "commit": "eecf001c78dc81e592dbef97dfed05364d481dce",
+    "dirty": true
+  },
+  "tasks": {
+    "data-hall-mep-routing": {
+      "run": "my-harness-20261209-203717",
+      "trial": "data-hall-mep-routing__hF57nKJ",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "fa4e58addfc7c2538841f4baf5c2022757b597b8a5bb7f3769331859c7597fd1",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {},
+      "final_message": "edad8ed17704a03fbc3b06f7ad71522091779e73",
+      "deleted": [],
+      "skipped": []
+    }
+  }
+}
