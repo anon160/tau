@@ -1,7 +1,7 @@
-name: my-harness
-model_api: gemini/gemini-3.5-flash-lite
-# To switch to a Google-sponsored model for submission, replace model_api with
-# google-cloud/<id> (see ple/docs/models.md) and remove model_base_url.
+name: tau
+# Gemma 4 26B A4B, one of the Google-sponsored competition models.
+# Locally it runs through a MODEL_PROXY_URL relay that speaks this model name.
+model_api: google-cloud/gemma-4-26b
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
