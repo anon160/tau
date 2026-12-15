@@ -216,7 +216,9 @@ the deterministic CI gate must be investigated and included as a gap unless prov
 2. Audit `/tmp/spec_constraints.json` and `/tmp/verify_spec.py` against the governing specs, drawings, and addenda, \
 and run `python3 /tmp/verify_spec.py`. Do NOT edit `/tmp/verify_spec.py`. Report any governing constraint omitted, \
 weakened, or failing as a gap.
-3. Completeness against every requirement in the task (including governing revisions/addenda).
+3. Completeness against every requirement in the task (including governing revisions/addenda). For every table the \
+task specifies, count the rows the task implies (one per zone, panel, chord line, scenario, ...) and report a gap if \
+any are missing: a missing row can leave a downstream total undefined.
 4. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
 
 If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, \
@@ -985,6 +987,11 @@ class Agent:
     self.spec_gate_error: str = ""
     self.spec_prompt: str = ""
     self.pending_images: list[tuple[str, str, str]] = []
+    # Non-empty once the model endpoint has stopped answering for good (an
+    # exhausted quota, an outage). The run then ends cleanly with whatever is
+    # on disk, so a partial deliverable is still graded instead of becoming a
+    # harness error.
+    self.model_down: str = ""
 
   async def probe_environment(self) -> str:
     """Probes installed Python libraries and CLI tools in the task container.
@@ -1095,12 +1102,50 @@ PYEOF"""
             {k: v[0] for k, v in self._solution_precheck_cache.items()}
         ).encode("utf-8")
     ).decode("ascii")
+    # Embed the extractor source so archive expansion and content checks cannot
+    # be skipped when the `/tmp` copy written by the inventory pass is missing.
+    dext_b64 = ""
+    dext_path = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "deliverable_extractors.py"
+    )
+    if os.path.isfile(dext_path):
+      with open(dext_path, "rb") as fh:
+        dext_b64 = base64.b64encode(fh.read()).decode("ascii")
     script = f"""python3 - <<'PYEOF'
-import base64, csv, hashlib, json, os, xml.etree.ElementTree as ET, zipfile
+import base64, csv, hashlib, json, os, sys, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(base64.b64decode("{encoded}").decode("utf-8"))
 sol_cache = json.loads(base64.b64decode("{cache_b64}").decode("utf-8"))
 passed, failed, warnings, sol_results = [], [], [], {{}}
+
+_dext = None
+if "{dext_b64}":
+  try:
+    import types as _types
+    _dext = _types.ModuleType("deliverable_extractors")
+    exec(
+        compile(base64.b64decode("{dext_b64}").decode("utf-8"),
+                "<deliverable_extractors>", "exec"),
+        _dext.__dict__,
+    )
+  except Exception:
+    _dext = None
+if _dext is None:
+  try:
+    if "/tmp" not in sys.path:
+      sys.path.insert(0, "/tmp")
+    import deliverable_extractors as _dext
+  except Exception:
+    _dext = None
+if _dext is not None:
+  try:
+    _members, _arch_errors = _dext.expand_archives(paths)
+    for _err in _arch_errors:
+      if _err not in failed:
+        failed.append(_err)
+    paths.extend(_members)
+  except Exception as _exc:
+    warnings.append(f"WARNING: archive expansion failed: {{_exc}}")
 
 def opt_import(name):
   try:
@@ -1233,16 +1278,14 @@ for p in paths:
   except Exception as exc:
     failed.append(f"INVALID FORMAT ({{p}}): {{exc}}")
 
-try:
-  import sys as _sys
-  if "/tmp" not in _sys.path:
-    _sys.path.insert(0, "/tmp")
-  import deliverable_extractors as _dext
-  for _err in _dext.sanity_check_deliverables(paths):
-    if _err not in failed:
-      failed.append(_err)
-except Exception:
-  pass
+if _dext is not None:
+  try:
+    _sanity_targets = [p for p in paths if not p.lower().endswith(".zip")]
+    for _err in _dext.sanity_check_deliverables(_sanity_targets):
+      if _err not in failed:
+        failed.append(_err)
+  except Exception:
+    pass
 
 print(json.dumps({{"passed": passed, "failed": failed, "warnings": warnings, "sol_results": sol_results}}))
 PYEOF"""
@@ -2150,6 +2193,11 @@ PYEOF"""
         f"[TOKENS:WORK] prompt_tokens_after={self.prompt_tokens}"
         f" delta={self.prompt_tokens - _tok_before_work}"
     )
+    if self.model_down:
+      await self.session.log(
+          "run ends early: the model is unavailable after the build stage"
+      )
+      return summary
 
     # CI Gate: freeze spec_constraints.json written during Build before Verifier runs
     if self.session.time_left() is None or self.session.time_left() >= 120:
@@ -2158,6 +2206,8 @@ PYEOF"""
     # Stage 2: Independent Verification + Fix Loop
     _fix_round = 0
     for _ in range(MAX_FIX_ROUNDS):
+      if self.model_down:
+        break
       _fix_round += 1
       verify_margin = until(CHECK_SHARE / 2)
       if not time_for(verify_margin):
@@ -2217,6 +2267,8 @@ PYEOF"""
           await self.run_loop(work_msgs, self.tools, fix_margin, final=True)
           or summary
       )
+      if self.model_down:
+        break
       if self.session.time_left() is None or self.session.time_left() >= 120:
         await self.build_and_freeze_spec_suite(task, summary, upgrade_only=True)
 
@@ -2228,7 +2280,7 @@ PYEOF"""
         work_msgs,
         summary,
         reserve_sec=FINISH_MARGIN_SEC + until(CHECK_SHARE / 4),
-    )
+    ) if not self.model_down else summary
 
     # Final deterministic gate: run once even when the verify loop was skipped
     # for time, and once more after the last fix round.
@@ -2293,6 +2345,8 @@ PYEOF"""
     # head: the text of an answer cut off at the output limit
     nudges, head, turns = 0, "", 0
     while True:
+      if self.model_down:
+        return self.finish_offline(final)
       left = self.session.time_left()
       if left is not None and left < self.finish_margin:
         return await self.finish("Time is almost up for this step.", final=final)
@@ -2310,6 +2364,10 @@ PYEOF"""
       # what it streamed is the answer if the summary call fails too
       except CutOff:
         return await self.finish("Time is almost up for this step.", final=final)
+      except openai.APIError as exc:
+        self.model_down = f"{type(exc).__name__}: {str(exc)[:300]}"
+        await self.session.log(f"model endpoint unavailable: {self.model_down}")
+        return self.finish_offline(final)
       arguments = [parse_arguments(call) for call in reply.calls.values()]
       if reply.text or reply.calls:
         # A turn with neither (its output went to hidden reasoning, or a content
@@ -2386,6 +2444,29 @@ PYEOF"""
         self.pending_images.clear()
       if self.prompt_tokens > self.compact_at():
         await self.compact()
+
+  def finish_offline(self, final: bool = True) -> str:
+    """Ends a step without another model call after the endpoint fails.
+
+    Args:
+      final: Whether the returned text becomes the run's final message.
+
+    Returns:
+      The run's final message, or a short note when none was recorded yet.
+    """
+    note = (
+        "Stopped early: the model endpoint stopped answering "
+        f"({self.model_down}). The files already written to disk are the "
+        "final state of this run."
+    )
+    if not final:
+      return note
+    existing = (self.session.final_message or "").strip()
+    if not existing:
+      self.session.final_message = note
+    elif "Stopped early" not in existing:
+      self.session.final_message = f"{existing}\n\n{note}"
+    return self.session.final_message
 
   async def finish(self, why: str, final: bool = True) -> str:
     """Prompts the model for a final summary without tools when time is up.

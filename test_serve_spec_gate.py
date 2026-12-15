@@ -21,6 +21,7 @@ import os
 import subprocess
 import tempfile
 import unittest
+import zipfile
 
 import serve
 
@@ -254,6 +255,29 @@ class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
       json.dump({"voltage_drop": {"value": 1.5, "unit": "%"}}, fh)
     report, failures = await self.agent.run_verify_spec_gate()
     self.assertIn("SPEC GATE PASSED", report)
+
+  async def test_precheck_expands_zip_deliverables(self):
+    out_dir = os.path.join(self.workdir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+    bundle = os.path.join(out_dir, "submission.zip")
+    with zipfile.ZipFile(bundle, "w") as zf:
+      zf.writestr("costs.csv", "item,total\nsteel,inf\n")
+    report, failures = await self.agent.precheck_deliverables(
+        "", f"Wrote {bundle}"
+    )
+    self.assertTrue(any("Non-finite" in f for f in failures), report)
+    self.assertIn("FAILED CHECKS", report)
+
+  async def test_precheck_accepts_a_clean_bundle(self):
+    out_dir = os.path.join(self.workdir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+    bundle = os.path.join(out_dir, "submission.zip")
+    with zipfile.ZipFile(bundle, "w") as zf:
+      zf.writestr("costs.csv", "item,total\nsteel,12.5\n")
+    report, failures = await self.agent.precheck_deliverables(
+        "", f"Wrote {bundle}"
+    )
+    self.assertEqual([f for f in failures if "submission" in f or "costs" in f], [], report)
 
   async def test_precheck_still_runs_spec_gate_without_paths(self):
     with open(self.spec_path, "w", encoding="utf-8") as fh:

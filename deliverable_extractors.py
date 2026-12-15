@@ -16,11 +16,15 @@
 
 from __future__ import annotations
 
+import atexit
 import csv
 import importlib
 import json
+import math
 import os
 import re
+import shutil
+import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 import zipfile
@@ -28,6 +32,15 @@ from typing import Any
 
 XLSX_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 PLACEHOLDER_RE = re.compile(r"\b(?:TODO|TBD|FIXME|NaN)\b")
+NONFINITE_RE = re.compile(r"\b(?:inf|infinity|nan)\b", re.IGNORECASE)
+
+# PLE tasks often ask for one `submission.zip` holding several workbooks,
+# drawings and PDFs. The pre-check sees only the archive unless its members are
+# expanded, so an empty or half-built bundle would otherwise pass silently.
+ARCHIVE_SUFFIXES = (".zip",)
+ARCHIVE_MAX_MEMBERS = 200
+ARCHIVE_MAX_MEMBER_BYTES = 64 * 1024 * 1024
+ARCHIVE_MAX_TOTAL_BYTES = 256 * 1024 * 1024
 
 # EXPRESS-rule validation is ~40x slower than parsing: a 200 KiB model takes
 # several seconds, and the whole precheck must finish within its 45 s budget.
@@ -455,47 +468,153 @@ def _ifc_express_errors(model: Any, path: str) -> list[str]:
   ]
 
 
-def sanity_check_deliverables(paths: list[str]) -> list[str]:
-  """Runs deterministic content sanity checks on `.xlsx`, `.pdf`, and `.ifc` deliverables."""
+def _safe_member_name(name: str) -> str:
+  """Returns a normalised relative member path, or "" if it escapes the root."""
+  if not name or name.endswith(("/", "\\")):
+    return ""
+  norm = os.path.normpath(name.replace("\\", "/"))
+  if os.path.isabs(norm) or norm == ".." or norm.startswith("../"):
+    return ""
+  return norm
+
+
+def expand_archives(paths: list[str]) -> tuple[list[str], list[str]]:
+  """Extracts the members of `.zip` deliverables so they can be checked.
+
+  Args:
+    paths: Candidate deliverable paths; non-archive entries are ignored.
+
+  Returns:
+    A tuple `(member_paths, errors)`. `member_paths` are the extracted files,
+    in a temporary directory that is removed when the interpreter exits.
+    `errors` are structural failures (empty, oversized, corrupt or unsafe).
+  """
+  member_paths: list[str] = []
   errors: list[str] = []
+  for path in paths:
+    if not os.path.isfile(path) or not path.lower().endswith(ARCHIVE_SUFFIXES):
+      continue
+    try:
+      with zipfile.ZipFile(path, "r") as zf:
+        members = [i for i in zf.infolist() if not i.is_dir()]
+        if not members:
+          errors.append(f"EMPTY ARCHIVE ({path}): no files inside")
+          continue
+        if len(members) > ARCHIVE_MAX_MEMBERS:
+          errors.append(
+              f"ARCHIVE TOO LARGE ({path}): {len(members)} members "
+              f"(limit {ARCHIVE_MAX_MEMBERS})"
+          )
+          continue
+        total = sum(max(0, int(i.file_size)) for i in members)
+        if total > ARCHIVE_MAX_TOTAL_BYTES:
+          errors.append(
+              f"ARCHIVE TOO LARGE ({path}): {total} uncompressed bytes "
+              f"(limit {ARCHIVE_MAX_TOTAL_BYTES})"
+          )
+          continue
+        dest = tempfile.mkdtemp(
+            prefix=os.path.splitext(os.path.basename(path))[0] + "_"
+        )
+        atexit.register(shutil.rmtree, dest, True)
+        for info in members:
+          rel = _safe_member_name(info.filename)
+          if not rel:
+            errors.append(f"UNSAFE ARCHIVE MEMBER ({path}): {info.filename}")
+            continue
+          if info.file_size > ARCHIVE_MAX_MEMBER_BYTES:
+            errors.append(
+                f"ARCHIVE MEMBER TOO LARGE ({path}): {info.filename} "
+                f"({info.file_size} bytes)"
+            )
+            continue
+          out = os.path.join(dest, rel)
+          os.makedirs(os.path.dirname(out) or dest, exist_ok=True)
+          with zf.open(info) as src, open(out, "wb") as dst:
+            shutil.copyfileobj(src, dst, 1024 * 1024)
+          member_paths.append(out)
+    except (zipfile.BadZipFile, OSError) as exc:
+      errors.append(f"INVALID ARCHIVE ({path}): {exc}")
+  return member_paths, errors
+
+
+def _sanity_check_path(path: str, openpyxl: Any, ifcopenshell: Any) -> list[str]:
+  """Checks one file; raises if it cannot be read at all."""
+  errors: list[str] = []
+  ext = os.path.splitext(path)[1].lower()
+  if ext in (".xlsx", ".xlsm") and openpyxl is not None:
+    wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    try:
+      for sheet in wb.sheetnames:
+        ws = wb[sheet]
+        for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+          for c_idx, val in enumerate(row, start=1):
+            if isinstance(val, str) and val.strip() in XLSX_ERRORS:
+              errors.append(f"Excel error {val.strip()} at {path}#{sheet}!R{r_idx}C{c_idx}")
+              break
+            if isinstance(val, float) and not math.isfinite(val):
+              errors.append(
+                  f"Non-finite number {val} at {path}#{sheet}!R{r_idx}C{c_idx}"
+              )
+            elif isinstance(val, str) and NONFINITE_RE.search(val):
+              errors.append(
+                  f"Non-finite text {val.strip()!r} at {path}#{sheet}!R{r_idx}C{c_idx}"
+              )
+    finally:
+      wb.close()
+  elif ext in (".csv", ".tsv"):
+    try:
+      with open(path, "r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.reader(fh, delimiter="\t" if ext == ".tsv" else ","))
+    except (OSError, UnicodeDecodeError):
+      return errors
+    for r_idx, row in enumerate(rows, start=1):
+      for c_idx, val in enumerate(row, start=1):
+        if NONFINITE_RE.search(val or ""):
+          errors.append(
+              f"Non-finite text {val.strip()!r} at {path}!R{r_idx}C{c_idx}"
+          )
+  elif ext == ".pdf":
+    try:
+      txt = _read_pdf_text(path)
+      if txt.strip() and PLACEHOLDER_RE.search(txt):
+        errors.append(f"PDF contains placeholder text (TODO/TBD/NaN): {path}")
+    except RuntimeError:
+      pass
+  elif ext == ".ifc":
+    if ifcopenshell is not None:
+      try:
+        model = ifcopenshell.open(path)
+        if not model.by_type("IfcUnitAssignment"):
+          errors.append(f"IFC missing IfcUnitAssignment: {path}")
+        elif os.path.getsize(path) <= IFC_EXPRESS_MAX_BYTES:
+          errors.extend(_ifc_express_errors(model, path))
+      except Exception as exc:
+        errors.append(f"IFC failed to parse ({exc}): {path}")
+    else:
+      errors.extend(_check_ifc_step_stdlib(path))
+  return errors
+
+
+def sanity_check_deliverables(paths: list[str]) -> list[str]:
+  """Runs deterministic content sanity checks on `.xlsx`, `.pdf`, `.ifc`, `.csv`.
+
+  `.zip` deliverables are expanded first, so a bundle is held to the same
+  checks as the files it contains. A file that cannot be read is reported
+  rather than skipped: swallowing the error would hide every later check too.
+  """
+  member_paths, errors = expand_archives(paths)
+  paths = list(paths) + member_paths
   openpyxl = _opt_import("openpyxl")
   ifcopenshell = _opt_import("ifcopenshell")
   for path in paths:
     if not os.path.isfile(path):
       continue
-    ext = os.path.splitext(path)[1].lower()
-    if ext in (".xlsx", ".xlsm") and openpyxl is not None:
-      wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
-      try:
-        for sheet in wb.sheetnames:
-          ws = wb[sheet]
-          for r_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
-            for c_idx, val in enumerate(row, start=1):
-              if isinstance(val, str) and val.strip() in XLSX_ERRORS:
-                errors.append(f"Excel error {val.strip()} at {path}#{sheet}!R{r_idx}C{c_idx}")
-                break
-      finally:
-        wb.close()
-    elif ext == ".pdf":
-      try:
-        txt = _read_pdf_text(path)
-        if txt.strip() and PLACEHOLDER_RE.search(txt):
-          errors.append(f"PDF contains placeholder text (TODO/TBD/NaN): {path}")
-      except RuntimeError:
-        pass
-    elif ext == ".ifc":
-      if ifcopenshell is not None:
-        try:
-          model = ifcopenshell.open(path)
-          if not model.by_type("IfcUnitAssignment"):
-            errors.append(f"IFC missing IfcUnitAssignment: {path}")
-          elif os.path.getsize(path) <= IFC_EXPRESS_MAX_BYTES:
-            errors.extend(_ifc_express_errors(model, path))
-        except Exception as exc:
-          errors.append(f"IFC failed to parse ({exc}): {path}")
-      else:
-        errors.extend(_check_ifc_step_stdlib(path))
-  return errors
+    try:
+      errors.extend(_sanity_check_path(path, openpyxl, ifcopenshell))
+    except Exception as exc:
+      errors.append(f"Could not inspect {path}: {exc}")
+  return list(dict.fromkeys(errors))
 
 
 def sanity_warnings(paths: list[str]) -> list[str]:

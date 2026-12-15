@@ -93,5 +93,73 @@ class FinalMessageTest(unittest.IsolatedAsyncioTestCase):
     self.assertEqual(self.session.final_message, out)
 
 
+class ModelDownTest(unittest.IsolatedAsyncioTestCase):
+  """An exhausted quota must end the run, not turn it into a harness error."""
+
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.session = FakeSession(self.tmp.name)
+    self.agent = serve.Agent(self.session)
+
+  def transport_error(self) -> Exception:
+    return serve.openai.APIError("quota exceeded", request=None, body=None)
+
+  async def test_api_error_keeps_what_was_already_summarised(self):
+    calls = 0
+
+    async def fake_complete(tool_choice="auto", reserve=None, head=None):
+      nonlocal calls
+      calls += 1
+      if calls == 1:
+        return tool_call_reply("reading the plans")
+      raise self.transport_error()
+
+    async def fake_tool(name, arguments):
+      return "ok"
+
+    self.agent.complete = fake_complete
+    self.agent.run_tool = fake_tool
+    self.session.final_message = "Section 2 subtotal is 1,284,000"
+
+    out = await self.agent.run_loop(
+        [{"role": "user", "content": "check the estimate"}],
+        serve.TOOLS,
+        0.0,
+        final=True,
+    )
+    self.assertIn("Stopped early", out)
+    self.assertIn("Section 2 subtotal is 1,284,000", out)
+    self.assertEqual(self.session.final_message, out)
+    self.assertTrue(self.agent.model_down)
+
+  async def test_no_prior_summary_gets_an_explanatory_final_message(self):
+    async def fake_complete(tool_choice="auto", reserve=None, head=None):
+      raise self.transport_error()
+
+    self.agent.complete = fake_complete
+    out = await self.agent.run_loop(
+        [{"role": "user", "content": "build it"}], serve.TOOLS, 0.0, final=True
+    )
+    self.assertIn("Stopped early", out)
+    self.assertEqual(self.session.final_message, out)
+
+  async def test_a_dead_model_is_not_called_again(self):
+    calls = 0
+
+    async def fake_complete(tool_choice="auto", reserve=None, head=None):
+      nonlocal calls
+      calls += 1
+      return text_reply("should not happen")
+
+    self.agent.complete = fake_complete
+    self.agent.model_down = "RateLimitError: quota exceeded"
+    out = await self.agent.run_loop(
+        [{"role": "user", "content": "continue"}], serve.TOOLS, 0.0, final=True
+    )
+    self.assertEqual(calls, 0)
+    self.assertIn("quota exceeded", out)
+
+
 if __name__ == "__main__":
   unittest.main()

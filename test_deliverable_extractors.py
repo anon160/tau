@@ -22,6 +22,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from unittest import mock
 
 import deliverable_extractors as de
@@ -153,6 +154,113 @@ class EmbeddedExtractorsTest(unittest.TestCase):
     script = sc.generate_verify_script([constraint], [])
     self.assertIn("extract_from_source_ref", script)
     self.assertNotIn("__DEXT_SOURCE__", script)
+
+
+class ArchiveExpansionTest(unittest.TestCase):
+  """A zipped bundle is held to the same checks as the files it contains."""
+
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+
+  def make_zip(self, name, members):
+    path = os.path.join(self.tmp.name, name)
+    with zipfile.ZipFile(path, "w") as zf:
+      for arcname, data in members.items():
+        zf.writestr(arcname, data)
+    return path
+
+  def test_members_are_expanded(self):
+    bundle = self.make_zip("submission.zip", {
+        "costs.csv": "item,total\nsteel,12.5\n",
+        "notes.md": "all good\n",
+    })
+    members, errors = de.expand_archives([bundle])
+    self.assertEqual(errors, [])
+    self.assertEqual(
+        sorted(os.path.basename(p) for p in members),
+        ["costs.csv", "notes.md"],
+    )
+
+  def test_non_finite_member_value_fails_sanity(self):
+    bundle = self.make_zip("submission.zip", {
+        "costs.csv": "item,total\nsteel,inf\n",
+    })
+    errors = de.sanity_check_deliverables([bundle])
+    self.assertTrue(any("Non-finite" in e for e in errors), errors)
+
+  def test_clean_bundle_passes_sanity(self):
+    bundle = self.make_zip("submission.zip", {
+        "costs.csv": "item,total\nsteel,12.5\n",
+    })
+    self.assertEqual(de.sanity_check_deliverables([bundle]), [])
+
+  def test_member_errors_are_not_duplicated(self):
+    bundle = self.make_zip("submission.zip", {"costs.csv": "a\nnan\n"})
+    members, _ = de.expand_archives([bundle])
+    errors = de.sanity_check_deliverables([bundle] + members)
+    self.assertEqual(len(errors), len(set(errors)))
+
+  def test_empty_archive_is_reported(self):
+    bundle = self.make_zip("empty.zip", {})
+    errors = de.sanity_check_deliverables([bundle])
+    self.assertTrue(any("EMPTY ARCHIVE" in e for e in errors), errors)
+
+  def test_path_traversal_member_is_rejected(self):
+    bundle = self.make_zip("evil.zip", {"../escape.csv": "a\n1\n"})
+    _, errors = de.expand_archives([bundle])
+    self.assertTrue(any("UNSAFE ARCHIVE MEMBER" in e for e in errors), errors)
+    self.assertFalse(os.path.exists(os.path.join(self.tmp.name, "..", "escape.csv")))
+
+  def test_loose_files_are_unaffected(self):
+    plain = os.path.join(self.tmp.name, "plain.csv")
+    with open(plain, "w", encoding="utf-8") as fh:
+      fh.write("a,b\n1,2\n")
+    self.assertEqual(de.sanity_check_deliverables([plain]), [])
+
+
+class NonFiniteXlsxTest(unittest.TestCase):
+  """A cost that went non-finite must be caught before the verifier sees it."""
+
+  def workbook(self, tmp, name="schedule.xlsx"):
+    openpyxl = de._opt_import("openpyxl")
+    if openpyxl is None:
+      self.skipTest("openpyxl not installed")
+    path = os.path.join(tmp, name)
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws["A1"] = "installed_cost"
+    ws["B1"] = "inf"
+    wb.save(path)
+    return path
+
+  def test_infinite_text_cell_is_reported(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      path = self.workbook(tmp)
+      errors = de.sanity_check_deliverables([path])
+      self.assertTrue(any("Non-finite" in e for e in errors), errors)
+
+  def test_unreadable_workbook_is_reported_not_skipped(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      path = self.workbook(tmp)
+      # A numeric cell holding `inf` is legal XML but not a legal number.
+      patched = os.path.join(tmp, "patched.xlsx")
+      sheet_xml = (
+          b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+          b'<worksheet xmlns="http://schemas.openxmlformats.org/'
+          b'spreadsheetml/2006/main"><sheetData><row r="1">'
+          b'<c r="A1" t="inlineStr"><is><t>cost</t></is></c>'
+          b'<c r="B1" t="n"><v>inf</v></c>'
+          b"</row></sheetData></worksheet>"
+      )
+      with zipfile.ZipFile(path) as zin, zipfile.ZipFile(patched, "w") as zout:
+        for item in zin.infolist():
+          data = zin.read(item.filename)
+          if item.filename == "xl/worksheets/sheet1.xml":
+            data = sheet_xml
+          zout.writestr(item, data)
+      errors = de.sanity_check_deliverables([patched])
+      self.assertTrue(any("Could not inspect" in e for e in errors), errors)
 
 
 class IfcSanityTest(unittest.TestCase):

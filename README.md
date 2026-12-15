@@ -40,6 +40,10 @@ key through the standard `MODEL_*`, `OPENAI_*`, and `GEMINI_*` variables.
   worker starts, so a later planner cannot silently loosen them.
 - A precheck runs an embedded `solution.py` under the task's time contract
   before the verifier does.
+- The precheck inspects deliverable contents, not just their extensions:
+  zipped bundles are expanded and every member is format-checked, non-finite
+  numbers (`inf`/`nan`) are reported, and a workbook that cannot be read is a
+  failure rather than a silently skipped check.
 - When the task states an optimization objective and the hard constraints are
   met, an extra round searches for a better feasible design.
 - Long conversations are compacted at `COMPACT_AT_TOKENS` (45000 here) so the
