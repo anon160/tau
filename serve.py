@@ -193,10 +193,27 @@ value can be read directly from a deliverable, set `source_ref` (`xlsx://file#Sh
 `/tmp/verify_spec.py` extracts it deterministically instead of relying on self-reported metrics. After this \
 stage, the harness CI gate normalizes units, generates `/tmp/verify_spec.py`, and freezes its SHA-256 hash.
 - Work in small, verified steps. Compute numbers with Python rather than by hand, and double-check units.
+- Keep every dimension, constant, quantity, and assumption in one parameter block or build script, with a short \
+rationale for each non-obvious value. Build every deliverable and metric from that same source so files, plots, and \
+reported numbers cannot drift. Use one build/export/metric interface for every repeated part or row, and roll totals \
+up by quantity or multiplicity. Check non-exported reference items (bearings, keep-outs, adjacent systems) as virtual \
+components in clearance or interference checks.
+- For any quantity that varies with a parameter, angle, load case, scenario, zone, panel, or chord line, verify the \
+governing extreme over the full stated set (not one representative point) and report the value together with the \
+governing case. Count the rows/entries the task implies (one per zone, panel, chord line, scenario, ...) and confirm \
+none are missing or associated with the wrong row.
+- When selecting a catalogue, schedule, or library component, read every dimension and rating from the exact governing \
+row (model number and unit included) and re-check it against the source; do not substitute a nearby row or rely on \
+memory. Use governing-document thresholds only, never a self-chosen limit.
 - Write computed deliverable metrics to `/tmp/deliverable_metrics.json` \
 (`{{"<applies_to>": {{"value": <number>, "unit": "<unit>"}}}}`) from the same code that writes each deliverable, not by \
-hand. If `/tmp/verify_spec.py` is already present (read-only and SHA-256 verified), run `python3 /tmp/verify_spec.py` \
-as your acceptance test; do NOT modify or delete it.
+hand. For a value read directly from a deliverable, add `"source_ref"` (same URI forms as above) and, for a derived \
+total, add `"reduce": "sum|min|max|mean|count"` with `"inputs": ["<source_ref>", ...]`; the precheck recomputes \
+these from the written files and fails if the reported value disagrees. Re-read the deliverables after writing them \
+and recompute derived quantities from the files themselves. If `/tmp/verify_spec.py` is already present (read-only and \
+SHA-256 verified), run `python3 /tmp/verify_spec.py` as your acceptance test; do NOT modify or delete it.
+- For geometry, schedules, or behavior that varies over a range, also generate a plot or diagram of the computed \
+result under `/tmp/` from the same calculation and inspect it with `view_image` before finishing.
 - Write each deliverable exactly where, under the exact name, and in the format the task asks for. Produce office and \
 binary formats (docx, xlsx, pdf, ifc, zip, ...) with Python so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
@@ -219,7 +236,14 @@ weakened, or failing as a gap.
 3. Completeness against every requirement in the task (including governing revisions/addenda). For every table the \
 task specifies, count the rows the task implies (one per zone, panel, chord line, scenario, ...) and report a gap if \
 any are missing: a missing row can leave a downstream total undefined.
-4. Key engineering numbers and units recomputed in Python, plus CAD/IFC/MEP geometry or clearances if applicable.
+4. Key engineering numbers and units recomputed in Python from the deliverables themselves (not only from \
+`/tmp/deliverable_metrics.json`), plus CAD/IFC/MEP geometry or clearances if applicable. For any quantity that varies \
+with a parameter, load case, scenario, zone, or angle, check the governing extreme over the full stated set and report \
+which case governs. Verify each catalogue/equipment selection against the exact governing row (model, dimensions, \
+units) and reject any check threshold not supported by the governing documents. Also check that \
+`/tmp/deliverable_metrics.json` values agree with their declared `source_ref` / `reduce` inputs.
+5. Every gap previously reported in the verification gap ledger below has been re-checked: omit a gap if it is fixed, \
+and repeat it if it still fails. Do not accept a later fix that regresses an earlier one.
 
 If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, \
 actionable gaps to fix."""
@@ -941,6 +965,138 @@ def extract_deliverable_paths(
   return paths
 
 
+MAX_LEDGER_ITEMS = 60
+LEDGER_DISPLAY_ITEMS = 24
+
+
+def parse_gap_lines(text: str) -> list[str]:
+  """Splits a numbered or bulleted verifier reply into individual gaps."""
+  gaps: list[str] = []
+  for raw in (text or "").splitlines():
+    line = raw.strip()
+    if not line:
+      continue
+    match = re.match(r"^(?:\d+[.)]|[-*])\s+(.*)$", line)
+    if match:
+      gaps.append(match.group(1).strip())
+  if gaps:
+    return gaps
+  stripped = (text or "").strip()
+  if not stripped or stripped.strip("*_. \r\n\t").upper() == "PASS":
+    return []
+  return [stripped]
+
+
+class GapLedger:
+  """Tracks verification gaps across fix rounds as a regression checklist.
+
+  Every precheck failure and verifier gap stays visible by id in later rounds,
+  so a fix for a new gap cannot silently drop an earlier check. A fresh list
+  from the same source reconciles its open items: items absent from the new
+  list are marked resolved rather than deleted.
+  """
+
+  def __init__(self, max_items: int = MAX_LEDGER_ITEMS):
+    self.max_items = max_items
+    self.round = 0
+    self._items: dict[tuple[str, str], dict[str, Any]] = {}
+    self._order: list[tuple[str, str]] = []
+    self._dropped = 0
+
+  @staticmethod
+  def _gap_key(source: str, text: str) -> tuple[str, str]:
+    key = re.sub(r"\s+", " ", str(text)).strip().lower()
+    return source, key
+
+  def begin_round(self, label: str = "") -> None:
+    """Starts a new verification/fix round."""
+    self.round += 1
+
+  def record(self, source: str, gaps: list[str]) -> None:
+    """Reconciles open gaps for `source` with a fresh list of gaps."""
+    current: set[tuple[str, str]] = set()
+    for raw in gaps:
+      text = str(raw).strip().lstrip("-* ").strip()
+      if not text:
+        continue
+      key = self._gap_key(source, text)
+      if key in current:
+        continue
+      current.add(key)
+      if key in self._items:
+        item = self._items[key]
+        item["text"] = text
+        item["last_seen"] = self.round
+        if item["status"] != "open":
+          item["status"] = "open"
+          item["resolved_round"] = None
+          item["reopened"] = item.get("reopened", 0) + 1
+      elif len(self._order) < self.max_items:
+        self._items[key] = {
+            "id": f"G{len(self._order) + 1:02d}",
+            "text": text,
+            "source": source,
+            "first_seen": self.round,
+            "last_seen": self.round,
+            "status": "open",
+            "resolved_round": None,
+        }
+        self._order.append(key)
+      else:
+        self._dropped += 1
+    for key in self._order:
+      item = self._items[key]
+      if (
+          item["source"] == source
+          and item["status"] == "open"
+          and key not in current
+      ):
+        item["status"] = "resolved"
+        item["resolved_round"] = self.round
+
+  def open_items(self) -> list[dict[str, Any]]:
+    """Returns open items in first-seen order."""
+    return [
+        self._items[k] for k in self._order if self._items[k]["status"] == "open"
+    ]
+
+  def all_items(self) -> list[dict[str, Any]]:
+    """Returns every ledger item in first-seen order."""
+    return [self._items[k] for k in self._order]
+
+  def format_for_prompt(self, limit: int = LEDGER_DISPLAY_ITEMS) -> str:
+    """Formats the ledger as a compact checklist for verifier/fix prompts."""
+    if not self._order:
+      return ""
+    items = self.all_items()
+    open_count = sum(1 for item in items if item["status"] == "open")
+    # Keep all open gaps first, then the most recent resolved ones as
+    # regression checks.
+    ordered = [i for i in items if i["status"] == "open"]
+    ordered += [i for i in items if i["status"] != "open"][-max(0, limit - len(ordered)):]
+    shown = ordered[:limit]
+    hidden = len(items) - len(shown)
+    lines = [
+        "## Verification gap ledger",
+        "Re-check each item; omit it only if it is fixed and do not regress "
+        "resolved items.",
+    ]
+    for item in shown:
+      status = item["status"]
+      if status == "resolved":
+        status = f"resolved r{item.get('resolved_round')}"
+      else:
+        status = f"open since r{item['first_seen']}"
+      lines.append(f"- [{item['id']}][{item['source']}, {status}] {item['text']}")
+    if self._dropped:
+      lines.append(f"- ({self._dropped} further gap(s) not retained)")
+    if hidden:
+      lines.append(f"- ({hidden} older item(s) omitted)")
+    if open_count == 0:
+      lines.append("- No open ledger gaps.")
+    return "\n".join(lines)
+
+
 class StreamCut(openai.OpenAIError):  # pylint: disable=g-bad-exception-name
   """Raised when an SSE stream ends before reporting a finish reason.
 
@@ -982,6 +1138,8 @@ class Agent:
     self.spec_corpus: dict[str, str] | None = None
     self.corpus_truncated: set[str] = set()
     self._solution_precheck_cache: dict[str, tuple[str, list[str], list[str]]] = {}
+    # Persistent verification gaps across precheck/verifier/fix rounds.
+    self.gap_ledger = GapLedger()
     # Deliverable paths named in spec_constraints.json, for snapshotting.
     self.spec_deliverables: list[str] = []
     self.spec_gate_error: str = ""
@@ -1102,6 +1260,10 @@ PYEOF"""
             {k: v[0] for k, v in self._solution_precheck_cache.items()}
         ).encode("utf-8")
     ).decode("ascii")
+    metrics_path = os.environ.get("VERIFY_METRICS_PATH", VERIFY_METRICS_DEFAULT)
+    metrics_b64 = base64.b64encode(
+        json.dumps(metrics_path).encode("utf-8")
+    ).decode("ascii")
     # Embed the extractor source so archive expansion and content checks cannot
     # be skipped when the `/tmp` copy written by the inventory pass is missing.
     dext_b64 = ""
@@ -1116,6 +1278,7 @@ import base64, csv, hashlib, json, os, sys, xml.etree.ElementTree as ET, zipfile
 
 paths = json.loads(base64.b64decode("{encoded}").decode("utf-8"))
 sol_cache = json.loads(base64.b64decode("{cache_b64}").decode("utf-8"))
+metrics_path = json.loads(base64.b64decode("{metrics_b64}").decode("utf-8"))
 passed, failed, warnings, sol_results = [], [], [], {{}}
 
 _dext = None
@@ -1286,6 +1449,12 @@ if _dext is not None:
         failed.append(_err)
   except Exception:
     pass
+  try:
+    for _err in _dext.check_metrics_consistency(metrics_path, paths):
+      if _err not in failed:
+        failed.append(_err)
+  except Exception as _exc:
+    warnings.append(f"WARNING: metrics consistency check failed: {{_exc}}")
 
 print(json.dumps({{"passed": passed, "failed": failed, "warnings": warnings, "sol_results": sol_results}}))
 PYEOF"""
@@ -2209,12 +2378,14 @@ PYEOF"""
       if self.model_down:
         break
       _fix_round += 1
+      self.gap_ledger.begin_round(f"fix round {_fix_round}")
       verify_margin = until(CHECK_SHARE / 2)
       if not time_for(verify_margin):
         break
       precheck_report, precheck_failures = await self.precheck_deliverables(
           "", summary
       )
+      self.gap_ledger.record("precheck", precheck_failures)
       await self.session.log(f"precheck: {precheck_report[:800]}")
       if precheck_failures:
         verdict = (
@@ -2225,11 +2396,14 @@ PYEOF"""
             f"verifier: skipped (CI gate found {len(precheck_failures)} failure(s))"
         )
       else:
+        ledger_section = self.gap_ledger.format_for_prompt()
         review = (
             f"## Task\n{task}\n\n## The engineer's"
             f" summary\n{summary}\n\n## Deterministic CI Gate\n"
             f"{precheck_report}"
         )
+        if ledger_section:
+          review += f"\n\n{ledger_section}"
         verify_msgs = [
             {
                 "role": "system",
@@ -2247,7 +2421,9 @@ PYEOF"""
         )
         await self.session.log(f"verifier: {verdict[:1000]}")
         if verdict.strip("*_. \r\n\t").upper() in ("", "PASS"):
+          self.gap_ledger.record("verifier", [])
           break
+        self.gap_ledger.record("verifier", parse_gap_lines(verdict))
       fix_margin = (
           min(FINISH_MARGIN_SEC, max(total, 0) / 4)
           if total is not None
@@ -2255,13 +2431,20 @@ PYEOF"""
       )
       if not time_for(fix_margin):
         break
+      ledger_section = self.gap_ledger.format_for_prompt()
+      fix_prompt = (
+          "An independent verifier checked your deliverables and found"
+          f" these gaps:\n{verdict}\n\nFix every gap, re-verify the files,"
+          " and reply with your updated summary."
+      )
+      if ledger_section:
+        fix_prompt += (
+            f"\n\n{ledger_section}\n\nRe-check every open and resolved ledger "
+            "item before finishing; do not regress a resolved item."
+        )
       work_msgs.append({
           "role": "user",
-          "content": (
-              "An independent verifier checked your deliverables and found"
-              f" these gaps:\n{verdict}\n\nFix every gap, re-verify the files,"
-              " and reply with your updated summary."
-          ),
+          "content": fix_prompt,
       })
       summary = (
           await self.run_loop(work_msgs, self.tools, fix_margin, final=True)
@@ -2288,6 +2471,7 @@ PYEOF"""
     failures: list[str] = []
     if time_for(final_margin):
       report, failures = await self.precheck_deliverables("", summary)
+      self.gap_ledger.record("final gate", failures)
       await self.session.log(f"final gate: {report[:800]}")
       if failures:
         fix_margin = (
@@ -2309,6 +2493,7 @@ PYEOF"""
               or summary
           )
           report, failures = await self.precheck_deliverables("", summary)
+          self.gap_ledger.record("final gate", failures)
           await self.session.log(f"final gate after fix: {report[:800]}")
     await self.session.log(
         f"[TOKENS:TOTAL] final_prompt_tokens={self.prompt_tokens}"

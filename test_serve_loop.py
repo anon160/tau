@@ -161,5 +161,45 @@ class ModelDownTest(unittest.IsolatedAsyncioTestCase):
     self.assertIn("quota exceeded", out)
 
 
+class GapLedgerTest(unittest.TestCase):
+  def test_gaps_persist_across_rounds(self):
+    ledger = serve.GapLedger()
+    ledger.begin_round("r1")
+    ledger.record("precheck", ["Missing row B"])
+    ledger.begin_round("r2")
+    ledger.record("precheck", ["Missing row C"])
+    items = {item["text"]: item for item in ledger.all_items()}
+    self.assertEqual(items["Missing row B"]["status"], "resolved")
+    self.assertEqual(items["Missing row C"]["status"], "open")
+    text = ledger.format_for_prompt()
+    self.assertIn("Missing row B", text)
+    self.assertIn("resolved r2", text)
+    self.assertIn("open since r2", text)
+
+  def test_repeated_gap_reopens_and_keeps_first_seen(self):
+    ledger = serve.GapLedger()
+    ledger.begin_round()
+    ledger.record("verifier", ["Row 4 uses the wrong unit"])
+    ledger.begin_round()
+    ledger.record("verifier", [])
+    self.assertEqual(ledger.open_items(), [])
+    ledger.begin_round()
+    ledger.record("verifier", ["Row 4 uses the wrong unit"])
+    item = ledger.all_items()[0]
+    self.assertEqual(item["first_seen"], 1)
+    self.assertEqual(item["status"], "open")
+    self.assertEqual(item.get("reopened"), 1)
+
+  def test_parse_gap_lines_splits_numbered_and_falls_back(self):
+    self.assertEqual(
+        serve.parse_gap_lines("1. First gap\n2. Second gap\n"),
+        ["First gap", "Second gap"],
+    )
+    self.assertEqual(serve.parse_gap_lines("PASS"), [])
+    self.assertEqual(serve.parse_gap_lines("One unnumbered gap"), [
+        "One unnumbered gap"
+    ])
+
+
 if __name__ == "__main__":
   unittest.main()

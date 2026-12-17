@@ -436,5 +436,98 @@ class IfcExpressValidationTest(unittest.TestCase):
     self.assertEqual(calls, [small])
 
 
+class MetricsConsistencyTest(unittest.TestCase):
+  """Self-reported metrics are recomputed from the deliverables that hold them."""
+
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+
+  def write_json(self, name, data):
+    path = os.path.join(self.tmp.name, name)
+    with open(path, "w", encoding="utf-8") as fh:
+      json.dump(data, fh)
+    return path
+
+  def test_direct_source_ref_matches_or_fails(self):
+    data = self.write_json("out.json", {"strength": 4500})
+    metrics = self.write_json("metrics.json", {
+        "strength": {
+            "value": 4500,
+            "unit": "psi",
+            "source_ref": f"json://{data}#strength",
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(metrics), [])
+    self.write_json("metrics.json", {
+        "strength": {
+            "value": 3000,
+            "unit": "psi",
+            "source_ref": f"json://{data}#strength",
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("METRIC MISMATCH", errors[0])
+
+  def test_sum_reduce_recomputes_from_rows(self):
+    csv_path = os.path.join(self.tmp.name, "schedule.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("item,cost\nsteel,100\nconcrete,250\n")
+    good = self.write_json("metrics.json", {
+        "installed_cost": {
+            "value": 350,
+            "unit": "USD",
+            "reduce": "sum",
+            "inputs": [
+                f"csv://{csv_path}?row=steel&col=cost",
+                f"csv://{csv_path}?row=concrete&col=cost",
+            ],
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(good), [])
+    self.write_json("metrics.json", {
+        "installed_cost": {
+            "value": 300,
+            "unit": "USD",
+            "reduce": "sum",
+            "inputs": [
+                f"csv://{csv_path}?row=steel&col=cost",
+                f"csv://{csv_path}?row=concrete&col=cost",
+            ],
+        },
+    })
+    errors = de.check_metrics_consistency(good)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("sum of 2 input(s) is 350", errors[0])
+
+  def test_max_reduce_and_unit_mismatch(self):
+    csv_path = os.path.join(self.tmp.name, "loads.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("case,load\nA,10\nB,25\n")
+    metrics = self.write_json("metrics.json", {
+        "governing_load": {
+            "value": 25,
+            "unit": "kN",
+            "reduce": "max",
+            "inputs": [
+                f"csv://{csv_path}?row=A&col=load",
+                f"csv://{csv_path}?row=B&col=load",
+            ],
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(metrics), [])
+
+  def test_invalid_declarations_are_reported(self):
+    metrics = self.write_json("metrics.json", {
+        "bad_op": {"value": 1, "reduce": "median", "inputs": ["csv://x"]},
+        "no_inputs": {"value": 1, "reduce": "sum", "inputs": []},
+        "both": {"value": 1, "source_ref": "json://x#a", "reduce": "sum",
+                 "inputs": ["json://x#a"]},
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 3)
+
+
 if __name__ == "__main__":
   unittest.main()

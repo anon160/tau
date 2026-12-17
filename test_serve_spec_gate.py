@@ -289,6 +289,79 @@ class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
     self.assertIn("SPEC GATE FAILED", report)
     self.assertEqual(len(failures), 1)
 
+  async def test_spec_gate_recomputes_metric_even_when_limit_passes(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "deliverables": [],
+          "constraints": [{
+              "source_doc": "spec.pdf",
+              "clause": "5.1",
+              "quantity": "compressive strength",
+              "unit": "psi",
+              "operator": "<=",
+              "threshold": 1000,
+              "applies_to": "compressive_strength",
+          }],
+      }, fh)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    csv_path = os.path.join(self.workdir, "costs.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("item,total\nsteel,400\nconcrete,600\n")
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "compressive_strength": {
+              "value": 900,
+              "unit": "psi",
+              "reduce": "sum",
+              "inputs": [
+                  f"csv://{csv_path}?row=steel&col=total",
+                  f"csv://{csv_path}?row=concrete&col=total",
+              ],
+          },
+      }, fh)
+    report, failures = await self.agent.run_verify_spec_gate()
+    self.assertIn("SPEC GATE FAILED", report)
+    self.assertTrue(any("METRIC MISMATCH" in f for f in failures), failures)
+
+  async def test_precheck_recomputes_declared_metric_from_deliverable(self):
+    out_dir = os.path.join(self.workdir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+    csv_path = os.path.join(out_dir, "costs.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("item,total\nsteel,100\nconcrete,250\n")
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "installed_cost": {
+              "value": 300,
+              "unit": "USD",
+              "reduce": "sum",
+              "inputs": [
+                  f"csv://{csv_path}?row=steel&col=total",
+                  f"csv://{csv_path}?row=concrete&col=total",
+              ],
+          },
+      }, fh)
+    report, failures = await self.agent.precheck_deliverables(
+        "", f"Wrote {csv_path}"
+    )
+    self.assertTrue(any("METRIC MISMATCH" in f for f in failures), report)
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "installed_cost": {
+              "value": 350,
+              "unit": "USD",
+              "reduce": "sum",
+              "inputs": [
+                  f"csv://{csv_path}?row=steel&col=total",
+                  f"csv://{csv_path}?row=concrete&col=total",
+              ],
+          },
+      }, fh)
+    report, failures = await self.agent.precheck_deliverables(
+        "", f"Wrote {csv_path}"
+    )
+    self.assertFalse(any("METRIC" in f for f in failures), report)
+
   async def test_corpus_constraints_excluded_from_baseline_lock(self):
     with open(os.path.join(self.workdir, "config.json"), "w", encoding="utf-8") as fh:
       json.dump({"max_iterations": 100, "cap": 5}, fh)

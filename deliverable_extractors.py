@@ -596,6 +596,166 @@ def _sanity_check_path(path: str, openpyxl: Any, ifcopenshell: Any) -> list[str]
   return errors
 
 
+_METRIC_REL_TOL = 1e-6
+_METRIC_REDUCERS = ("sum", "min", "max", "mean", "count", "product")
+
+
+def _metric_close(reported: Any, computed: float) -> bool:
+  if isinstance(reported, bool) or not isinstance(reported, (int, float)):
+    return False
+  if not math.isfinite(float(reported)) or not math.isfinite(computed):
+    return False
+  tol = _METRIC_REL_TOL * max(1.0, abs(float(reported)), abs(computed))
+  return abs(float(reported) - computed) <= tol
+
+
+def _metric_unit_matches(reported: Any, extracted: str | None) -> bool:
+  if extracted is None or str(extracted).strip() == "":
+    return True
+  if reported is None or str(reported).strip() == "":
+    return True
+  return str(reported).strip().lower() == str(extracted).strip().lower()
+
+
+def check_metrics_consistency(
+    metrics_path: str, deliverables: list[str] | None = None
+) -> list[str]:
+  """Recomputes declared metrics from source_refs in the written deliverables.
+
+  A metric entry may point at one value with `source_ref`, or declare a
+  derived total with `reduce` and `inputs` (a list of source_refs). Directly
+  readable values are re-extracted, and derived values are recomputed from the
+  files themselves; any disagreement is a hard precheck failure.
+  """
+  del deliverables  # reserved for future artifact-level cross-checks
+  if not metrics_path or not os.path.isfile(metrics_path):
+    return []
+  try:
+    with open(metrics_path, "r", encoding="utf-8") as fh:
+      metrics = json.load(fh)
+  except Exception as exc:
+    return [f"METRIC REPORT INVALID ({metrics_path}): {exc}"]
+  if not isinstance(metrics, dict):
+    return [f"METRIC REPORT INVALID ({metrics_path}): expected a JSON object"]
+
+  errors: list[str] = []
+  for key, entry in metrics.items():
+    if not isinstance(entry, dict):
+      continue
+    ref = entry.get("source_ref")
+    reducer = entry.get("reduce")
+    if ref and reducer:
+      errors.append(
+          f"METRIC DECLARATION INVALID ({key}): use either source_ref or "
+          "reduce+inputs, not both"
+      )
+      continue
+    if not ref and not reducer:
+      continue
+    reported = entry.get("value")
+    if reported is None:
+      errors.append(
+          f"METRIC MISSING VALUE ({key}): declared source_ref/reduce but no "
+          "computed value"
+      )
+      continue
+
+    if ref:
+      try:
+        computed, extracted_unit = extract_from_source_ref(str(ref))
+      except Exception as exc:
+        errors.append(
+            f"METRIC EXTRACTION FAILED ({key}): {ref}: {exc}"
+        )
+        continue
+      if not _metric_close(reported, computed):
+        errors.append(
+            f"METRIC MISMATCH ({key}): reported {reported!r} but {ref} "
+            f"contains {computed:.6g}"
+        )
+      if not _metric_unit_matches(entry.get("unit"), extracted_unit):
+        errors.append(
+            f"METRIC UNIT MISMATCH ({key}): reported "
+            f"{entry.get('unit')!r} but {ref} contains {extracted_unit!r}"
+        )
+      continue
+
+    op = str(reducer).strip().lower()
+    inputs = entry.get("inputs")
+    if op not in _METRIC_REDUCERS:
+      errors.append(
+          f"METRIC DECLARATION INVALID ({key}): unsupported reduce "
+          f"{reducer!r}; expected one of {', '.join(_METRIC_REDUCERS)}"
+      )
+      continue
+    if not isinstance(inputs, list) or not inputs:
+      errors.append(
+          f"METRIC DECLARATION INVALID ({key}): reduce {op!r} requires a "
+          "non-empty inputs list of source_refs"
+      )
+      continue
+    values: list[float] = []
+    units: set[str] = set()
+    failed_input = False
+    for idx, item in enumerate(inputs):
+      if not isinstance(item, str) or not item.strip():
+        errors.append(
+            f"METRIC DECLARATION INVALID ({key}): inputs[{idx}] is not a "
+            "source_ref string"
+        )
+        failed_input = True
+        continue
+      try:
+        val, ext_unit = extract_from_source_ref(item)
+      except Exception as exc:
+        errors.append(
+            f"METRIC INPUT EXTRACTION FAILED ({key}): inputs[{idx}]={item}: "
+            f"{exc}"
+        )
+        failed_input = True
+        continue
+      values.append(float(val))
+      if ext_unit is not None and str(ext_unit).strip():
+        units.add(str(ext_unit).strip())
+    if failed_input:
+      continue
+    if op == "count":
+      computed = float(len(values))
+    elif op == "sum":
+      computed = float(sum(values))
+    elif op == "product":
+      computed = 1.0
+      for val in values:
+        computed *= val
+    elif op == "min":
+      computed = float(min(values))
+    elif op == "max":
+      computed = float(max(values))
+    else:
+      computed = float(sum(values)) / len(values)
+
+    unit_note = ""
+    if op != "count":
+      folded = {u.lower() for u in units}
+      if len(folded) > 1:
+        unit_note = (
+            f" (inputs have mixed units: {', '.join(sorted(units))})"
+        )
+      elif units:
+        extracted = next(iter(units))
+        if not _metric_unit_matches(entry.get("unit"), extracted):
+          errors.append(
+              f"METRIC UNIT MISMATCH ({key}): reported "
+              f"{entry.get('unit')!r} but inputs contain {extracted!r}"
+          )
+    if not _metric_close(reported, computed):
+      errors.append(
+          f"METRIC MISMATCH ({key}): reported {reported!r} but {op} of "
+          f"{len(values)} input(s) is {computed:.6g}{unit_note}"
+      )
+  return errors
+
+
 def sanity_check_deliverables(paths: list[str]) -> list[str]:
   """Runs deterministic content sanity checks on `.xlsx`, `.pdf`, `.ifc`, `.csv`.
 

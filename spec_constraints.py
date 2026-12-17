@@ -1132,6 +1132,15 @@ def check_constraints():
   return errors, coverage
 
 
+def check_metrics_consistency():
+  if _dext is None or not os.path.isfile(METRICS_PATH):
+    return []
+  try:
+    return _dext.check_metrics_consistency(METRICS_PATH, DELIVERABLES)
+  except Exception as exc:
+    return [f"METRIC consistency check failed: {exc}"]
+
+
 def check_warnings():
   warns = list(_ADVISORY_WARNINGS)
   if _dext is not None and DELIVERABLES and hasattr(_dext, "sanity_warnings"):
@@ -1146,6 +1155,7 @@ def main():
   errors = check_deliverables()
   c_errors, coverage = check_constraints()
   errors.extend(c_errors)
+  errors.extend(check_metrics_consistency())
   print(json.dumps({
       "passed": not errors,
       "errors": errors,
@@ -1221,6 +1231,11 @@ def spec_prompt_section(constraints: list[Constraint]) -> str:
       '  {"<applies_to>": {"value": <number>, "unit": "<unit>"}}',
       "Emit that file from the same Python code that writes each deliverable; "
       "do not hand-enter values.",
+      "For a directly read value add `\"source_ref\"` (same URI forms as "
+      "`/tmp/spec_constraints.json`); for a derived total add "
+      "`\"reduce\": \"sum|min|max|mean|count\"` and `\"inputs\": "
+      "[\"<source_ref>\", ...]`. The gate recomputes them from the written "
+      "files and fails on disagreement.",
       "",
       "| applies_to | quantity | requirement | clause |",
       "|---|---|---|---|",
