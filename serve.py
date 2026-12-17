@@ -208,10 +208,13 @@ memory. Use governing-document thresholds only, never a self-chosen limit.
 - Write computed deliverable metrics to `/tmp/deliverable_metrics.json` \
 (`{{"<applies_to>": {{"value": <number>, "unit": "<unit>"}}}}`) from the same code that writes each deliverable, not by \
 hand. For a value read directly from a deliverable, add `"source_ref"` (same URI forms as above) and, for a derived \
-total, add `"reduce": "sum|min|max|mean|count"` with `"inputs": ["<source_ref>", ...]`; the precheck recomputes \
-these from the written files and fails if the reported value disagrees. Re-read the deliverables after writing them \
-and recompute derived quantities from the files themselves. If `/tmp/verify_spec.py` is already present (read-only and \
-SHA-256 verified), run `python3 /tmp/verify_spec.py` as your acceptance test; do NOT modify or delete it.
+total, add `"reduce": "sum|min|max|mean|count|product"` with `"inputs": ["<source_ref>", ...]`; the precheck \
+recomputes these from the written files and fails if the reported value disagrees. A CSV input with `column=<header>` \
+instead of `row=`/`col=` spans every data row in that column, so one input can summarize a whole table. Prefer \
+absolute source_ref paths (relative paths resolve against the task workdir). Re-read the deliverables after writing \
+them and recompute derived quantities from the files themselves. If `/tmp/verify_spec.py` \
+is already present (read-only and SHA-256 verified), run `python3 /tmp/verify_spec.py` as your acceptance test; do NOT \
+modify or delete it.
 - For geometry, schedules, or behavior that varies over a range, also generate a plot or diagram of the computed \
 result under `/tmp/` from the same calculation and inspect it with `view_image` before finishing.
 - Write each deliverable exactly where, under the exact name, and in the format the task asks for. Produce office and \
@@ -1450,7 +1453,9 @@ if _dext is not None:
   except Exception:
     pass
   try:
-    for _err in _dext.check_metrics_consistency(metrics_path, paths):
+    for _err in _dext.check_metrics_consistency(
+        metrics_path, paths, base_dir=os.getcwd()
+    ):
       if _err not in failed:
         failed.append(_err)
   except Exception as _exc:

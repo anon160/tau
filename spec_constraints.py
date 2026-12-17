@@ -1136,7 +1136,9 @@ def check_metrics_consistency():
   if _dext is None or not os.path.isfile(METRICS_PATH):
     return []
   try:
-    return _dext.check_metrics_consistency(METRICS_PATH, DELIVERABLES)
+    return _dext.check_metrics_consistency(
+        METRICS_PATH, DELIVERABLES, base_dir=os.getcwd()
+    )
   except Exception as exc:
     return [f"METRIC consistency check failed: {exc}"]
 
@@ -1235,7 +1237,10 @@ def spec_prompt_section(constraints: list[Constraint]) -> str:
       "`/tmp/spec_constraints.json`); for a derived total add "
       "`\"reduce\": \"sum|min|max|mean|count\"` and `\"inputs\": "
       "[\"<source_ref>\", ...]`. The gate recomputes them from the written "
-      "files and fails on disagreement.",
+      "files and fails on disagreement. CSV inputs may list one row with "
+      "`?row=<label>&col=<header>` or cover a whole column with "
+      "`?column=<header>`. Prefer absolute source_ref paths; relative paths "
+      "resolve against the task workdir.",
       "",
       "| applies_to | quantity | requirement | clause |",
       "|---|---|---|---|",

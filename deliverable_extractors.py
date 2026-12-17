@@ -183,9 +183,17 @@ def _extract_json(path: str, fragment: str) -> tuple[float, str | None]:
   return _parse_number(cur), unit
 
 
+def _csv_col_query(query: dict[str, list[str]]) -> str:
+  return (
+      (query.get("col") or query.get("column") or [""])[0]
+      .strip()
+      .lower()
+  )
+
+
 def _extract_csv(path: str, query: dict[str, list[str]]) -> tuple[float, str | None]:
   row_q = (query.get("row") or [""])[0].strip().lower()
-  col_q = (query.get("col") or [""])[0].strip().lower()
+  col_q = _csv_col_query(query)
   with open(path, "r", encoding="utf-8", newline="") as fh:
     rows = list(csv.reader(fh))
   if not rows:
@@ -197,6 +205,27 @@ def _extract_csv(path: str, query: dict[str, list[str]]) -> tuple[float, str | N
       target = r[col_idx] if (col_idx is not None and col_idx < len(r)) else r[-1]
       return _parse_number(target), None
   raise ValueError(f"CSV row {row_q!r} / col {col_q!r} not found in {path}")
+
+
+def _extract_csv_column(
+    path: str, query: dict[str, list[str]]
+) -> tuple[list[float], str | None]:
+  col_q = _csv_col_query(query)
+  with open(path, "r", encoding="utf-8", newline="") as fh:
+    rows = list(csv.reader(fh))
+  if not rows:
+    raise ValueError(f"Empty CSV: {path}")
+  headers = [h.strip().lower() for h in rows[0]]
+  if col_q not in headers:
+    raise ValueError(f"CSV column {col_q!r} not found in {path}")
+  col_idx = headers.index(col_q)
+  values: list[float] = []
+  for r in rows[1:]:
+    if col_idx < len(r) and str(r[col_idx]).strip() != "":
+      values.append(_parse_number(r[col_idx]))
+  if not values:
+    raise ValueError(f"CSV column {col_q!r} has no values in {path}")
+  return values, None
 
 
 def _read_pdf_text(path: str) -> str:
@@ -276,13 +305,40 @@ def _parse_query(raw_query: str) -> dict[str, list[str]]:
   return out
 
 
-def extract_from_source_ref(source_ref: str) -> tuple[float, str | None]:
+def _ref_path_from_url(parsed: urllib.parse.ParseResult) -> str:
+  """Returns the local filesystem path from a source_ref URI.
+
+  `scheme:///abs/path` is absolute; `scheme://relative/path` is accepted as a
+  workdir-relative path (the netloc is the first path component).
+  """
+  if parsed.netloc and parsed.netloc.lower() != "localhost":
+    return f"{parsed.netloc}{parsed.path}"
+  return parsed.path
+
+
+def _resolve_ref_path(path: str, base_dir: str | None = None) -> str:
+  """Resolves an absolute or relative deliverable path from a source_ref."""
+  if os.path.isabs(path):
+    candidates = [path]
+  else:
+    candidates = []
+    if base_dir:
+      candidates.append(os.path.join(base_dir, path))
+    candidates.append(os.path.join(os.getcwd(), path))
+    candidates.append(path)
+  for candidate in candidates:
+    if os.path.isfile(candidate):
+      return candidate
+  raise FileNotFoundError(f"Deliverable not found for source_ref: {path}")
+
+
+def extract_from_source_ref(
+    source_ref: str, base_dir: str | None = None
+) -> tuple[float, str | None]:
   """Extracts `(numeric_value, optional_unit)` from a deliverable `source_ref` URI."""
   parsed = urllib.parse.urlparse(source_ref)
   scheme = parsed.scheme.lower()
-  path = f"/{parsed.netloc}{parsed.path}" if parsed.netloc else parsed.path
-  if not os.path.isfile(path):
-    raise FileNotFoundError(f"Deliverable not found for source_ref: {path}")
+  path = _resolve_ref_path(_ref_path_from_url(parsed), base_dir)
   query = _parse_query(parsed.query)
   fragment = urllib.parse.unquote(parsed.fragment)
   if scheme in ("xlsx", "xlsm"):
@@ -298,6 +354,27 @@ def extract_from_source_ref(source_ref: str) -> tuple[float, str | None]:
   if scheme == "ifc":
     return _extract_ifc(path, fragment, query)
   raise ValueError(f"Unsupported source_ref scheme: {scheme!r}")
+
+
+def extract_values_from_source_ref(
+    source_ref: str, base_dir: str | None = None
+) -> tuple[list[float], str | None]:
+  """Extracts one value, or every data row for a whole-column CSV ref.
+
+  A `csv://...?column=<header>` (or `col=`) reference without `row=` covers
+  all data rows in that column, so a single input to a `reduce` can summarize
+  a whole schedule without listing one URI per row.
+  """
+  parsed = urllib.parse.urlparse(source_ref)
+  if parsed.scheme.lower() == "csv":
+    path = _resolve_ref_path(_ref_path_from_url(parsed), base_dir)
+    query = _parse_query(parsed.query)
+    row_q = (query.get("row") or [""])[0].strip()
+    col_q = _csv_col_query(query)
+    if not row_q and col_q:
+      return _extract_csv_column(path, query)
+  value, unit = extract_from_source_ref(source_ref, base_dir)
+  return [float(value)], unit
 
 
 _STEP_DEF_RE = re.compile(r"^#(\d+)\s*=\s*([A-Z0-9_]+)\s*\((.*)\)\s*;\s*$", re.S)
@@ -618,7 +695,9 @@ def _metric_unit_matches(reported: Any, extracted: str | None) -> bool:
 
 
 def check_metrics_consistency(
-    metrics_path: str, deliverables: list[str] | None = None
+    metrics_path: str,
+    deliverables: list[str] | None = None,
+    base_dir: str | None = None,
 ) -> list[str]:
   """Recomputes declared metrics from source_refs in the written deliverables.
 
@@ -628,6 +707,8 @@ def check_metrics_consistency(
   files themselves; any disagreement is a hard precheck failure.
   """
   del deliverables  # reserved for future artifact-level cross-checks
+  if base_dir is None:
+    base_dir = os.getcwd()
   if not metrics_path or not os.path.isfile(metrics_path):
     return []
   try:
@@ -662,7 +743,9 @@ def check_metrics_consistency(
 
     if ref:
       try:
-        computed, extracted_unit = extract_from_source_ref(str(ref))
+        computed, extracted_unit = extract_from_source_ref(
+            str(ref), base_dir=base_dir
+        )
       except Exception as exc:
         errors.append(
             f"METRIC EXTRACTION FAILED ({key}): {ref}: {exc}"
@@ -706,7 +789,9 @@ def check_metrics_consistency(
         failed_input = True
         continue
       try:
-        val, ext_unit = extract_from_source_ref(item)
+        extracted_values, ext_unit = extract_values_from_source_ref(
+            item, base_dir=base_dir
+        )
       except Exception as exc:
         errors.append(
             f"METRIC INPUT EXTRACTION FAILED ({key}): inputs[{idx}]={item}: "
@@ -714,7 +799,7 @@ def check_metrics_consistency(
         )
         failed_input = True
         continue
-      values.append(float(val))
+      values.extend(float(val) for val in extracted_values)
       if ext_unit is not None and str(ext_unit).strip():
         units.add(str(ext_unit).strip())
     if failed_input:
@@ -751,7 +836,8 @@ def check_metrics_consistency(
     if not _metric_close(reported, computed):
       errors.append(
           f"METRIC MISMATCH ({key}): reported {reported!r} but {op} of "
-          f"{len(values)} input(s) is {computed:.6g}{unit_note}"
+          f"{len(values)} value(s) from {len(inputs)} input(s) is "
+          f"{computed:.6g}{unit_note}"
       )
   return errors
 

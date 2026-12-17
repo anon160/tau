@@ -47,7 +47,9 @@ key through the standard `MODEL_*`, `OPENAI_*`, and `GEMINI_*` variables.
 - Metrics in `/tmp/deliverable_metrics.json` that declare a `source_ref`, or
   a `reduce` (`sum`/`min`/`max`/`mean`/`count`/`product`) over input
   `source_ref`s, are recomputed from the written deliverables; disagreement is
-  a precheck failure.
+  a precheck failure. A CSV input can name one row (`?row=&col=`) or a whole
+  column (`?column=`), and relative source_ref paths resolve against the task
+  workdir.
 - A persistent gap ledger carries precheck failures and verifier gaps across
   fix rounds, so later fixes re-check earlier ones instead of dropping them.
 - The worker and verifier prompts require range/worst-case checks, exact

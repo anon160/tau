@@ -499,7 +499,49 @@ class MetricsConsistencyTest(unittest.TestCase):
     })
     errors = de.check_metrics_consistency(good)
     self.assertEqual(len(errors), 1)
-    self.assertIn("sum of 2 input(s) is 350", errors[0])
+    self.assertIn("sum of 2 value(s) from 2 input(s) is 350", errors[0])
+
+  def test_column_ref_reduces_every_row(self):
+    csv_path = os.path.join(self.tmp.name, "strengths.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("case,strength_psi\nA,4200\nB,4500\nC,3900\n")
+    metrics = self.write_json("metrics.json", {
+        "compressive_strength": {
+            "value": 3900,
+            "unit": "psi",
+            "reduce": "min",
+            "inputs": [f"csv://{csv_path}?column=strength_psi"],
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(metrics), [])
+    self.write_json("metrics.json", {
+        "compressive_strength": {
+            "value": 4200,
+            "unit": "psi",
+            "reduce": "min",
+            "inputs": [f"csv://{csv_path}?column=strength_psi"],
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("min of 3 value(s) from 1 input(s) is 3900", errors[0])
+
+  def test_relative_source_ref_resolves_against_base_dir(self):
+    os.makedirs(os.path.join(self.tmp.name, "output"), exist_ok=True)
+    csv_path = os.path.join(self.tmp.name, "output", "strengths.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("case,strength_psi\nA,4200\nB,3900\n")
+    metrics = self.write_json("metrics.json", {
+        "compressive_strength": {
+            "value": 3900,
+            "unit": "psi",
+            "reduce": "min",
+            "inputs": ["csv://output/strengths.csv?column=strength_psi"],
+        },
+    })
+    self.assertEqual(
+        de.check_metrics_consistency(metrics, base_dir=self.tmp.name), []
+    )
 
   def test_max_reduce_and_unit_mismatch(self):
     csv_path = os.path.join(self.tmp.name, "loads.csv")
@@ -517,6 +559,17 @@ class MetricsConsistencyTest(unittest.TestCase):
         },
     })
     self.assertEqual(de.check_metrics_consistency(metrics), [])
+    data = self.write_json("load.json", {"load": {"value": 25, "unit": "kN"}})
+    self.write_json("metrics.json", {
+        "governing_load": {
+            "value": 25,
+            "unit": "N",
+            "source_ref": f"json://{data}#load",
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("METRIC UNIT MISMATCH", errors[0])
 
   def test_invalid_declarations_are_reported(self):
     metrics = self.write_json("metrics.json", {
