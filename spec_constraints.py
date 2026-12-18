@@ -1240,7 +1240,9 @@ def spec_prompt_section(constraints: list[Constraint]) -> str:
       "files and fails on disagreement. CSV inputs may list one row with "
       "`?row=<label>&col=<header>` or cover a whole column with "
       "`?column=<header>`. Prefer absolute source_ref paths; relative paths "
-      "resolve against the task workdir.",
+      "resolve against the task workdir. Optionally add `\"cross_check\"` "
+      "with a second `value` or `source_ref`/`reduce` declaration; the gate "
+      "recomputes both and requires agreement (default rtol 1e-6).",
       "",
       "| applies_to | quantity | requirement | clause |",
       "|---|---|---|---|",

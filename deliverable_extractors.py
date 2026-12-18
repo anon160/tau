@@ -677,13 +677,21 @@ _METRIC_REL_TOL = 1e-6
 _METRIC_REDUCERS = ("sum", "min", "max", "mean", "count", "product")
 
 
-def _metric_close(reported: Any, computed: float) -> bool:
+def _metric_close_tol(
+    reported: Any, computed: Any, rtol: float, atol: float
+) -> bool:
   if isinstance(reported, bool) or not isinstance(reported, (int, float)):
     return False
-  if not math.isfinite(float(reported)) or not math.isfinite(computed):
+  if isinstance(computed, bool) or not isinstance(computed, (int, float)):
     return False
-  tol = _METRIC_REL_TOL * max(1.0, abs(float(reported)), abs(computed))
-  return abs(float(reported) - computed) <= tol
+  a, b = float(reported), float(computed)
+  if not math.isfinite(a) or not math.isfinite(b):
+    return False
+  return abs(a - b) <= atol + rtol * max(1.0, abs(a), abs(b))
+
+
+def _metric_close(reported: Any, computed: float) -> bool:
+  return _metric_close_tol(reported, computed, _METRIC_REL_TOL, 0.0)
 
 
 def _metric_unit_matches(reported: Any, extracted: str | None) -> bool:
@@ -692,6 +700,131 @@ def _metric_unit_matches(reported: Any, extracted: str | None) -> bool:
   if reported is None or str(reported).strip() == "":
     return True
   return str(reported).strip().lower() == str(extracted).strip().lower()
+
+
+def _eval_metric_decl(
+    entry: dict[str, Any],
+    tag: str,
+    base_dir: str,
+    errors: list[str],
+) -> tuple[float, str | None, str] | None:
+  """Evaluates one metric declaration and returns `(value, unit, summary)`."""
+  ref = entry.get("source_ref")
+  reducer = entry.get("reduce")
+  if ref and reducer:
+    errors.append(
+        f"METRIC DECLARATION INVALID ({tag}): use either source_ref or "
+        "reduce+inputs, not both"
+    )
+    return None
+  if ref:
+    try:
+      computed, extracted_unit = extract_from_source_ref(
+          str(ref), base_dir=base_dir
+      )
+    except Exception as exc:
+      errors.append(f"METRIC EXTRACTION FAILED ({tag}): {ref}: {exc}")
+      return None
+    if not _metric_unit_matches(entry.get("unit"), extracted_unit):
+      errors.append(
+          f"METRIC UNIT MISMATCH ({tag}): reported "
+          f"{entry.get('unit')!r} but {ref} contains {extracted_unit!r}"
+      )
+    return (
+        float(computed),
+        extracted_unit,
+        f"{ref} contains {computed:.6g}",
+    )
+  if reducer:
+    op = str(reducer).strip().lower()
+    inputs = entry.get("inputs")
+    if op not in _METRIC_REDUCERS:
+      errors.append(
+          f"METRIC DECLARATION INVALID ({tag}): unsupported reduce "
+          f"{reducer!r}; expected one of {', '.join(_METRIC_REDUCERS)}"
+      )
+      return None
+    if not isinstance(inputs, list) or not inputs:
+      errors.append(
+          f"METRIC DECLARATION INVALID ({tag}): reduce {op!r} requires a "
+          "non-empty inputs list of source_refs"
+      )
+      return None
+    values: list[float] = []
+    units: set[str] = set()
+    failed_input = False
+    for idx, item in enumerate(inputs):
+      if not isinstance(item, str) or not item.strip():
+        errors.append(
+            f"METRIC DECLARATION INVALID ({tag}): inputs[{idx}] is not a "
+            "source_ref string"
+        )
+        failed_input = True
+        continue
+      try:
+        extracted_values, ext_unit = extract_values_from_source_ref(
+            item, base_dir=base_dir
+        )
+      except Exception as exc:
+        errors.append(
+            f"METRIC INPUT EXTRACTION FAILED ({tag}): inputs[{idx}]={item}: "
+            f"{exc}"
+        )
+        failed_input = True
+        continue
+      values.extend(float(val) for val in extracted_values)
+      if ext_unit is not None and str(ext_unit).strip():
+        units.add(str(ext_unit).strip())
+    if failed_input:
+      return None
+    if op == "count":
+      computed = float(len(values))
+    elif op == "sum":
+      computed = float(sum(values))
+    elif op == "product":
+      computed = 1.0
+      for val in values:
+        computed *= val
+    elif op == "min":
+      computed = float(min(values))
+    elif op == "max":
+      computed = float(max(values))
+    else:
+      computed = float(sum(values)) / len(values)
+
+    unit_note = ""
+    extracted_unit: str | None = None
+    if op != "count":
+      folded = {u.lower() for u in units}
+      if len(folded) > 1:
+        unit_note = (
+            f" (inputs have mixed units: {', '.join(sorted(units))})"
+        )
+      elif units:
+        extracted_unit = next(iter(units))
+        if not _metric_unit_matches(entry.get("unit"), extracted_unit):
+          errors.append(
+              f"METRIC UNIT MISMATCH ({tag}): reported "
+              f"{entry.get('unit')!r} but inputs contain {extracted_unit!r}"
+          )
+    summary = (
+        f"{op} of {len(values)} value(s) from {len(inputs)} input(s) is "
+        f"{computed:.6g}{unit_note}"
+    )
+    return computed, extracted_unit, summary
+  if "value" in entry:
+    value = entry.get("value")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+    ):
+      errors.append(
+          f"METRIC DECLARATION INVALID ({tag}): value must be a finite number"
+      )
+      return None
+    return float(value), entry.get("unit"), f"declared value {float(value):.6g}"
+  return None
 
 
 def check_metrics_consistency(
@@ -705,6 +838,10 @@ def check_metrics_consistency(
   derived total with `reduce` and `inputs` (a list of source_refs). Directly
   readable values are re-extracted, and derived values are recomputed from the
   files themselves; any disagreement is a hard precheck failure.
+
+  An entry may also carry an optional `cross_check` object (same declaration
+  fields, or a plain `value`) for a second independent derivation. It must
+  agree with the primary value within `rtol`/`atol` (default relative 1e-6).
   """
   del deliverables  # reserved for future artifact-level cross-checks
   if base_dir is None:
@@ -723,6 +860,7 @@ def check_metrics_consistency(
   for key, entry in metrics.items():
     if not isinstance(entry, dict):
       continue
+    reported = entry.get("value")
     ref = entry.get("source_ref")
     reducer = entry.get("reduce")
     if ref and reducer:
@@ -731,113 +869,107 @@ def check_metrics_consistency(
           "reduce+inputs, not both"
       )
       continue
-    if not ref and not reducer:
-      continue
-    reported = entry.get("value")
-    if reported is None:
-      errors.append(
-          f"METRIC MISSING VALUE ({key}): declared source_ref/reduce but no "
-          "computed value"
-      )
-      continue
-
-    if ref:
-      try:
-        computed, extracted_unit = extract_from_source_ref(
-            str(ref), base_dir=base_dir
-        )
-      except Exception as exc:
+    if ref or reducer:
+      if reported is None:
         errors.append(
-            f"METRIC EXTRACTION FAILED ({key}): {ref}: {exc}"
+            f"METRIC MISSING VALUE ({key}): declared source_ref/reduce but no "
+            "computed value"
         )
         continue
+      evaluated = _eval_metric_decl(entry, key, base_dir, errors)
+      if evaluated is None:
+        continue
+      computed, _unit, summary = evaluated
       if not _metric_close(reported, computed):
         errors.append(
-            f"METRIC MISMATCH ({key}): reported {reported!r} but {ref} "
-            f"contains {computed:.6g}"
+            f"METRIC MISMATCH ({key}): reported {reported!r} but {summary}"
         )
-      if not _metric_unit_matches(entry.get("unit"), extracted_unit):
-        errors.append(
-            f"METRIC UNIT MISMATCH ({key}): reported "
-            f"{entry.get('unit')!r} but {ref} contains {extracted_unit!r}"
-        )
-      continue
 
-    op = str(reducer).strip().lower()
-    inputs = entry.get("inputs")
-    if op not in _METRIC_REDUCERS:
+    cross_check = entry.get("cross_check")
+    if cross_check is None:
+      continue
+    if not isinstance(cross_check, dict):
       errors.append(
-          f"METRIC DECLARATION INVALID ({key}): unsupported reduce "
-          f"{reducer!r}; expected one of {', '.join(_METRIC_REDUCERS)}"
+          f"METRIC DECLARATION INVALID ({key}): cross_check must be an object"
       )
       continue
-    if not isinstance(inputs, list) or not inputs:
+    if reported is None:
       errors.append(
-          f"METRIC DECLARATION INVALID ({key}): reduce {op!r} requires a "
-          "non-empty inputs list of source_refs"
+          f"METRIC MISSING VALUE ({key}): cross_check requires a primary value"
       )
       continue
-    values: list[float] = []
-    units: set[str] = set()
-    failed_input = False
-    for idx, item in enumerate(inputs):
-      if not isinstance(item, str) or not item.strip():
-        errors.append(
-            f"METRIC DECLARATION INVALID ({key}): inputs[{idx}] is not a "
-            "source_ref string"
-        )
-        failed_input = True
-        continue
-      try:
-        extracted_values, ext_unit = extract_values_from_source_ref(
-            item, base_dir=base_dir
-        )
-      except Exception as exc:
-        errors.append(
-            f"METRIC INPUT EXTRACTION FAILED ({key}): inputs[{idx}]={item}: "
-            f"{exc}"
-        )
-        failed_input = True
-        continue
-      values.extend(float(val) for val in extracted_values)
-      if ext_unit is not None and str(ext_unit).strip():
-        units.add(str(ext_unit).strip())
-    if failed_input:
+    cc_ref = cross_check.get("source_ref")
+    cc_reducer = cross_check.get("reduce")
+    cc_value = cross_check.get("value")
+    if cc_ref and cc_reducer:
+      errors.append(
+          f"METRIC DECLARATION INVALID ({key}.cross_check): use either "
+          "source_ref or reduce+inputs, not both"
+      )
       continue
-    if op == "count":
-      computed = float(len(values))
-    elif op == "sum":
-      computed = float(sum(values))
-    elif op == "product":
-      computed = 1.0
-      for val in values:
-        computed *= val
-    elif op == "min":
-      computed = float(min(values))
-    elif op == "max":
-      computed = float(max(values))
+    if cc_ref or cc_reducer:
+      cc_evaluated = _eval_metric_decl(
+          cross_check, f"{key}.cross_check", base_dir, errors
+      )
+      if cc_evaluated is None:
+        continue
+      alt, alt_unit, cc_summary = cc_evaluated
+      if cc_value is not None and not _metric_close(cc_value, alt):
+        errors.append(
+            f"METRIC CROSS-CHECK MISMATCH ({key}.cross_check): reported "
+            f"{cc_value!r} but {cc_summary}"
+        )
+    elif cc_value is not None:
+      if (
+          isinstance(cc_value, bool)
+          or not isinstance(cc_value, (int, float))
+          or not math.isfinite(float(cc_value))
+      ):
+        errors.append(
+            f"METRIC DECLARATION INVALID ({key}.cross_check): value must be "
+            "a finite number"
+        )
+        continue
+      alt = float(cc_value)
+      alt_unit = cross_check.get("unit")
     else:
-      computed = float(sum(values)) / len(values)
-
-    unit_note = ""
-    if op != "count":
-      folded = {u.lower() for u in units}
-      if len(folded) > 1:
-        unit_note = (
-            f" (inputs have mixed units: {', '.join(sorted(units))})"
-        )
-      elif units:
-        extracted = next(iter(units))
-        if not _metric_unit_matches(entry.get("unit"), extracted):
-          errors.append(
-              f"METRIC UNIT MISMATCH ({key}): reported "
-              f"{entry.get('unit')!r} but inputs contain {extracted!r}"
-          )
-    if not _metric_close(reported, computed):
       errors.append(
-          f"METRIC MISMATCH ({key}): reported {reported!r} but {op} of "
-          f"{len(values)} value(s) from {len(inputs)} input(s) is "
-          f"{computed:.6g}{unit_note}"
+          f"METRIC DECLARATION INVALID ({key}.cross_check): requires value, "
+          "source_ref, or reduce+inputs"
+      )
+      continue
+
+    rtol_raw = cross_check.get("rtol", entry.get("rtol", _METRIC_REL_TOL))
+    atol_raw = cross_check.get("atol", entry.get("atol", 0.0))
+    try:
+      rtol = float(rtol_raw)
+      atol = float(atol_raw)
+    except (TypeError, ValueError):
+      errors.append(
+          f"METRIC DECLARATION INVALID ({key}.cross_check): rtol/atol must "
+          "be numbers"
+      )
+      continue
+    if not (
+        math.isfinite(rtol)
+        and math.isfinite(atol)
+        and rtol >= 0.0
+        and atol >= 0.0
+    ):
+      errors.append(
+          f"METRIC DECLARATION INVALID ({key}.cross_check): rtol/atol must "
+          "be finite and non-negative"
+      )
+      continue
+    if not _metric_close_tol(reported, alt, rtol, atol):
+      errors.append(
+          f"METRIC CROSS-CHECK MISMATCH ({key}): primary {reported!r} vs "
+          f"cross_check {alt:.6g} (rtol={rtol:g}, atol={atol:g})"
+      )
+    if not _metric_unit_matches(entry.get("unit"), alt_unit):
+      errors.append(
+          f"METRIC CROSS-CHECK UNIT MISMATCH ({key}): primary "
+          f"{entry.get('unit')!r} vs cross_check {alt_unit!r}"
       )
   return errors
 

@@ -190,6 +190,54 @@ class GapLedgerTest(unittest.TestCase):
     self.assertEqual(item["status"], "open")
     self.assertEqual(item.get("reopened"), 1)
 
+  def test_identical_gaps_from_two_sources_are_one_item(self):
+    ledger = serve.GapLedger()
+    ledger.begin_round()
+    ledger.record("precheck", ["Missing row B"])
+    ledger.record("verifier", ["  missing   row b  "])
+    self.assertEqual(len(ledger.all_items()), 1)
+    item = ledger.all_items()[0]
+    self.assertEqual(item["sources"], ["precheck", "verifier"])
+    # One source dropping the gap does not resolve it while the other still
+    # reports it.
+    ledger.begin_round()
+    ledger.record("precheck", [])
+    ledger.record("verifier", ["Missing row B"])
+    self.assertEqual(len(ledger.open_items()), 1)
+    ledger.begin_round()
+    ledger.record("precheck", [])
+    ledger.record("verifier", [])
+    self.assertEqual(ledger.open_items(), [])
+    self.assertIn("0 open, 1 resolved", ledger.summary_line())
+
+  def test_summary_and_reopen_across_sources(self):
+    ledger = serve.GapLedger()
+    ledger.begin_round()
+    ledger.record("precheck", ["Gap A", "Gap B"])
+    ledger.begin_round()
+    # Both sources still report the same two gaps in the same wording.
+    ledger.record("verifier", ["Gap A", "Gap B"])
+    ledger.record("precheck", ["Gap A", "Gap B"])
+    self.assertEqual(
+        ledger.summary_line(), "gap ledger: 2 open, 0 resolved, 0 reopened"
+    )
+    ledger.begin_round()
+    ledger.record("precheck", ["Gap A"])
+    ledger.record("verifier", ["Gap A"])
+    self.assertEqual(
+        ledger.summary_line(), "gap ledger: 1 open, 1 resolved, 0 reopened"
+    )
+    ledger.begin_round()
+    ledger.record("verifier", ["Gap A", "Gap B"])
+    ledger.record("precheck", ["Gap A"])
+    self.assertEqual(
+        ledger.summary_line(), "gap ledger: 2 open, 0 resolved, 1 reopened"
+    )
+    text = ledger.format_for_prompt()
+    self.assertIn("[G01]", text)
+    self.assertIn("[G02]", text)
+    self.assertIn("reopened 1", text)
+
   def test_parse_gap_lines_splits_numbered_and_falls_back(self):
     self.assertEqual(
         serve.parse_gap_lines("1. First gap\n2. Second gap\n"),

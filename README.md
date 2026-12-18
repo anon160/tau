@@ -49,12 +49,23 @@ key through the standard `MODEL_*`, `OPENAI_*`, and `GEMINI_*` variables.
   `source_ref`s, are recomputed from the written deliverables; disagreement is
   a precheck failure. A CSV input can name one row (`?row=&col=`) or a whole
   column (`?column=`), and relative source_ref paths resolve against the task
-  workdir.
+  workdir. An optional `cross_check` object supplies a second, independent
+  derivation (a value, `source_ref`, or `reduce`+`inputs`); it must agree with
+  the primary value within `rtol`/`atol` (default relative `1e-6`).
 - A persistent gap ledger carries precheck failures and verifier gaps across
-  fix rounds, so later fixes re-check earlier ones instead of dropping them.
-- The worker and verifier prompts require range/worst-case checks, exact
-  catalogue-row selection, one source of truth for parameters and outputs,
-  and a generated plot inspected with `view_image` for range-dependent work.
+  fix rounds, merges identical gaps from different sources, and tracks
+  open/resolved/reopened counts, so later fixes re-check earlier ones instead
+  of dropping them.
+- The worker and verifier prompts require range/worst-case checks, complete or
+  justified case coverage (both extremes when sampling), a second independent
+  derivation for headline results, fixed seeds and worst-case reporting for
+  stochastic work, calibration validated on independent points, exact
+  catalogue-row selection, one source of truth for parameters and outputs, and
+  a generated plot inspected with `view_image` for range-dependent work.
+- Known-answer checker canaries (`test_checker_canaries.py`) exercise clean
+  fixtures and single-mutation deliverables (wrong value, reducer, unit,
+  missing column, cross-check mismatch, non-finite values, corrupt archives)
+  so a checker cannot silently stop reading an artifact.
 - When the task states an optimization objective and the hard constraints are
   met, an extra round searches for a better feasible design.
 - Long conversations are compacted at `COMPACT_AT_TOKENS` (45000 here) so the

@@ -195,13 +195,24 @@ stage, the harness CI gate normalizes units, generates `/tmp/verify_spec.py`, an
 - Work in small, verified steps. Compute numbers with Python rather than by hand, and double-check units.
 - Keep every dimension, constant, quantity, and assumption in one parameter block or build script, with a short \
 rationale for each non-obvious value. Build every deliverable and metric from that same source so files, plots, and \
-reported numbers cannot drift. Use one build/export/metric interface for every repeated part or row, and roll totals \
-up by quantity or multiplicity. Check non-exported reference items (bearings, keep-outs, adjacent systems) as virtual \
-components in clearance or interference checks.
+reported numbers cannot drift. Any parameter shared across deliverables must have one value and unit everywhere. Use \
+one build/export/metric interface for every repeated part or row, and roll totals up by quantity or multiplicity. \
+Check non-exported reference items (bearings, keep-outs, adjacent systems) as virtual components in clearance or \
+interference checks.
 - For any quantity that varies with a parameter, angle, load case, scenario, zone, panel, or chord line, verify the \
 governing extreme over the full stated set (not one representative point) and report the value together with the \
 governing case. Count the rows/entries the task implies (one per zone, panel, chord line, scenario, ...) and confirm \
-none are missing or associated with the wrong row.
+none are missing or associated with the wrong row. If the task defines a matrix of cases/corners/scenarios, enumerate \
+every case when feasible; if exhaustive enumeration is impractical, include both extremes and evenly spaced interior \
+points, state the total case count and sampling rationale, and never omit an extreme.
+- For each headline result, compute it two independent ways (for example, direct extraction from the written artifact \
+and a formula or reduce over rows, or analytical and simulated); check they agree within the stated tolerance and \
+report both. If they disagree, resolve the cause before finishing.
+- For stochastic or uncertain inputs (Monte Carlo, variation, sampling), fix and report the random seed and sample \
+count, and report the mean together with the worst case/percentile/min/max. Use the governing worst case for pass/fail.
+- If a correction, calibration, or fitted factor is needed, state the fit data and range, keep calibration separate \
+from raw results, validate on independent points, and never tune a factor until a check passes. Distinguish a data, \
+unit, or formula error from a physical calibration effect; do not calibrate away a discrepancy without a basis.
 - When selecting a catalogue, schedule, or library component, read every dimension and rating from the exact governing \
 row (model number and unit included) and re-check it against the source; do not substitute a nearby row or rely on \
 memory. Use governing-document thresholds only, never a self-chosen limit.
@@ -211,14 +222,17 @@ hand. For a value read directly from a deliverable, add `"source_ref"` (same URI
 total, add `"reduce": "sum|min|max|mean|count|product"` with `"inputs": ["<source_ref>", ...]`; the precheck \
 recomputes these from the written files and fails if the reported value disagrees. A CSV input with `column=<header>` \
 instead of `row=`/`col=` spans every data row in that column, so one input can summarize a whole table. Prefer \
-absolute source_ref paths (relative paths resolve against the task workdir). Re-read the deliverables after writing \
-them and recompute derived quantities from the files themselves. If `/tmp/verify_spec.py` \
-is already present (read-only and SHA-256 verified), run `python3 /tmp/verify_spec.py` as your acceptance test; do NOT \
-modify or delete it.
+absolute source_ref paths (relative paths resolve against the task workdir). For an optional independent cross-check, \
+add `"cross_check": {{"value": <number>, "unit": "<unit>"}}` (or a second `"source_ref"` / `reduce`+`inputs` \
+declaration); it must agree with the primary value within optional `"rtol"`/`"atol"` (default 1e-6 relative). Re-read \
+the deliverables after writing them and recompute derived quantities from the files themselves. If \
+`/tmp/verify_spec.py` is already present (read-only and SHA-256 verified), run `python3 /tmp/verify_spec.py` as your \
+acceptance test; do NOT modify or delete it.
 - For geometry, schedules, or behavior that varies over a range, also generate a plot or diagram of the computed \
 result under `/tmp/` from the same calculation and inspect it with `view_image` before finishing.
-- Write each deliverable exactly where, under the exact name, and in the format the task asks for. Produce office and \
-binary formats (docx, xlsx, pdf, ifc, zip, ...) with Python so they are real files of that format.
+- Write each deliverable exactly where, under the exact name, and in the format the task asks for. Keep column/key \
+names, units, and row labels consistent across linked tables and deliverables. Produce office and binary formats \
+(docx, xlsx, pdf, ifc, zip, ...) with Python so they are real files of that format.
 - Before you finish, open every deliverable again and check that it is complete and readable.
 - You have about {minutes} minutes in total; the time left is shown after the results of your tools.
 
@@ -238,18 +252,26 @@ and run `python3 /tmp/verify_spec.py`. Do NOT edit `/tmp/verify_spec.py`. Report
 weakened, or failing as a gap.
 3. Completeness against every requirement in the task (including governing revisions/addenda). For every table the \
 task specifies, count the rows the task implies (one per zone, panel, chord line, scenario, ...) and report a gap if \
-any are missing: a missing row can leave a downstream total undefined.
+any are missing: a missing row can leave a downstream total undefined. Verify any enumerated case matrix is complete; \
+if a sampling scheme was used instead of exhaustive coverage, confirm it includes both extremes and has a stated \
+rationale for omitted cases.
 4. Key engineering numbers and units recomputed in Python from the deliverables themselves (not only from \
 `/tmp/deliverable_metrics.json`), plus CAD/IFC/MEP geometry or clearances if applicable. For any quantity that varies \
 with a parameter, load case, scenario, zone, or angle, check the governing extreme over the full stated set and report \
 which case governs. Verify each catalogue/equipment selection against the exact governing row (model, dimensions, \
 units) and reject any check threshold not supported by the governing documents. Also check that \
-`/tmp/deliverable_metrics.json` values agree with their declared `source_ref` / `reduce` inputs.
+`/tmp/deliverable_metrics.json` values agree with their declared `source_ref` / `reduce` inputs, and recompute any \
+optional `cross_check` declaration; the two independent derivations must agree. Check shared parameters have one value \
+and unit across all deliverables. For stochastic work, confirm the fixed seed and sample count and that the worst \
+case is reported; re-run a sample to confirm reproducibility. For any calibration/fitted correction, check it was \
+validated on independent points and was not fitted on the same points used to claim pass/fail; reject a correction \
+that merely tunes a check to pass.
 5. Every gap previously reported in the verification gap ledger below has been re-checked: omit a gap if it is fixed, \
 and repeat it if it still fails. Do not accept a later fix that regresses an earlier one.
 
 If everything holds, reply with the single word PASS and nothing else. Otherwise reply with a numbered list of specific, \
-actionable gaps to fix."""
+actionable gaps to fix. Each gap must name the artifact, quantity, expected value and unit, actual value and unit, and \
+the governing case or clause where applicable."""
 
 MCP_DIRECT = """
 
@@ -994,68 +1016,77 @@ class GapLedger:
   """Tracks verification gaps across fix rounds as a regression checklist.
 
   Every precheck failure and verifier gap stays visible by id in later rounds,
-  so a fix for a new gap cannot silently drop an earlier check. A fresh list
-  from the same source reconciles its open items: items absent from the new
-  list are marked resolved rather than deleted.
+  so a fix for a new gap cannot silently drop an earlier check. Identical gaps
+  reported by different sources are one item; each source reconciles only the
+  items it reported, and an item resolves when no active source reports it.
   """
 
   def __init__(self, max_items: int = MAX_LEDGER_ITEMS):
     self.max_items = max_items
     self.round = 0
-    self._items: dict[tuple[str, str], dict[str, Any]] = {}
-    self._order: list[tuple[str, str]] = []
+    self._items: dict[str, dict[str, Any]] = {}
+    self._order: list[str] = []
+    self._dropped_keys: set[str] = set()
     self._dropped = 0
 
   @staticmethod
-  def _gap_key(source: str, text: str) -> tuple[str, str]:
-    key = re.sub(r"\s+", " ", str(text)).strip().lower()
-    return source, key
+  def _gap_key(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text)).strip().lower()
 
   def begin_round(self, label: str = "") -> None:
     """Starts a new verification/fix round."""
     self.round += 1
 
   def record(self, source: str, gaps: list[str]) -> None:
-    """Reconciles open gaps for `source` with a fresh list of gaps."""
-    current: set[tuple[str, str]] = set()
+    """Reconciles the gaps reported by `source` in the current round."""
+    current: dict[str, str] = {}
     for raw in gaps:
       text = str(raw).strip().lstrip("-* ").strip()
       if not text:
         continue
-      key = self._gap_key(source, text)
-      if key in current:
-        continue
-      current.add(key)
+      key = self._gap_key(text)
+      if key not in current:
+        current[key] = text
+
+    for key in self._order:
+      item = self._items[key]
+      active = item["active_sources"]
+      if source in active and key not in current:
+        active.remove(source)
+        if not active:
+          item["status"] = "resolved"
+          item["resolved_round"] = self.round
+
+    for key, text in current.items():
       if key in self._items:
         item = self._items[key]
+        if source not in item["active_sources"]:
+          item["active_sources"].append(source)
+        if source not in item["sources"]:
+          item["sources"].append(source)
+        was_resolved = item["status"] != "open"
         item["text"] = text
         item["last_seen"] = self.round
-        if item["status"] != "open":
-          item["status"] = "open"
-          item["resolved_round"] = None
+        item["status"] = "open"
+        item["resolved_round"] = None
+        if was_resolved:
           item["reopened"] = item.get("reopened", 0) + 1
       elif len(self._order) < self.max_items:
         self._items[key] = {
             "id": f"G{len(self._order) + 1:02d}",
             "text": text,
             "source": source,
+            "sources": [source],
+            "active_sources": [source],
             "first_seen": self.round,
             "last_seen": self.round,
             "status": "open",
             "resolved_round": None,
         }
         self._order.append(key)
-      else:
+      elif key not in self._dropped_keys:
+        self._dropped_keys.add(key)
         self._dropped += 1
-    for key in self._order:
-      item = self._items[key]
-      if (
-          item["source"] == source
-          and item["status"] == "open"
-          and key not in current
-      ):
-        item["status"] = "resolved"
-        item["resolved_round"] = self.round
 
   def open_items(self) -> list[dict[str, Any]]:
     """Returns open items in first-seen order."""
@@ -1066,6 +1097,16 @@ class GapLedger:
   def all_items(self) -> list[dict[str, Any]]:
     """Returns every ledger item in first-seen order."""
     return [self._items[k] for k in self._order]
+
+  def summary_line(self) -> str:
+    """Returns a compact one-line status summary for logs."""
+    items = self.all_items()
+    open_count = sum(1 for item in items if item["status"] == "open")
+    reopened = sum(1 for item in items if item.get("reopened"))
+    return (
+        f"gap ledger: {open_count} open, {len(items) - open_count} resolved, "
+        f"{reopened} reopened"
+    )
 
   def format_for_prompt(self, limit: int = LEDGER_DISPLAY_ITEMS) -> str:
     """Formats the ledger as a compact checklist for verifier/fix prompts."""
@@ -1079,8 +1120,13 @@ class GapLedger:
     ordered += [i for i in items if i["status"] != "open"][-max(0, limit - len(ordered)):]
     shown = ordered[:limit]
     hidden = len(items) - len(shown)
+    reopened = sum(1 for item in items if item.get("reopened"))
+    status_bits = f"{open_count} open, {len(items) - open_count} resolved"
+    if reopened:
+      status_bits += f", {reopened} reopened"
     lines = [
         "## Verification gap ledger",
+        f"Status: {status_bits}.",
         "Re-check each item; omit it only if it is fixed and do not regress "
         "resolved items.",
     ]
@@ -1090,7 +1136,10 @@ class GapLedger:
         status = f"resolved r{item.get('resolved_round')}"
       else:
         status = f"open since r{item['first_seen']}"
-      lines.append(f"- [{item['id']}][{item['source']}, {status}] {item['text']}")
+      if item.get("reopened"):
+        status += f", reopened {item['reopened']}"
+      sources = "/".join(item.get("sources") or [item.get("source", "")])
+      lines.append(f"- [{item['id']}][{sources}, {status}] {item['text']}")
     if self._dropped:
       lines.append(f"- ({self._dropped} further gap(s) not retained)")
     if hidden:
@@ -2503,6 +2552,7 @@ PYEOF"""
     await self.session.log(
         f"[TOKENS:TOTAL] final_prompt_tokens={self.prompt_tokens}"
     )
+    await self.session.log(self.gap_ledger.summary_line())
     return append_unresolved_failures(
         summary or self.session.final_message, failures
     )

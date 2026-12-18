@@ -146,6 +146,36 @@ class EmbeddedExtractorsTest(unittest.TestCase):
       self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
       self.assertTrue(payload["passed"])
 
+  def test_frozen_script_recomputes_cross_check(self):
+    with tempfile.TemporaryDirectory() as tmp:
+      data = os.path.join(tmp, "out.json")
+      with open(data, "w") as fh:
+        json.dump({"strength": 4500}, fh)
+      metrics = os.path.join(tmp, "metrics.json")
+      good = {
+          "strength": {
+              "value": 4500,
+              "unit": "psi",
+              "source_ref": f"json://{data}#strength",
+              "cross_check": {"value": 4500, "unit": "psi"},
+          }
+      }
+      with open(metrics, "w") as fh:
+        json.dump(good, fh)
+      script = sc.generate_verify_script([], [])
+      env = {"VERIFY_METRICS_PATH": metrics,
+             "VERIFY_METRICS_TEMPLATE": os.path.join(tmp, "t.json")}
+      proc, payload = self.run_script(script, tmp, env)
+      self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+      self.assertTrue(payload["passed"])
+      good["strength"]["cross_check"]["value"] = 9999
+      with open(metrics, "w") as fh:
+        json.dump(good, fh)
+      proc, payload = self.run_script(script, tmp, env)
+      self.assertNotEqual(proc.returncode, 0)
+      self.assertTrue(any("CROSS-CHECK MISMATCH" in e
+                          for e in payload["errors"]), payload)
+
   def test_script_embeds_the_extractor_source(self):
     constraint = sc.normalize_constraint({
         "source_doc": "s", "clause": "1", "quantity": "q", "unit": "psi",
@@ -580,6 +610,121 @@ class MetricsConsistencyTest(unittest.TestCase):
     })
     errors = de.check_metrics_consistency(metrics)
     self.assertEqual(len(errors), 3)
+
+  def test_cross_check_value_agrees_or_fails(self):
+    metrics = self.write_json("metrics.json", {
+        "strength": {
+            "value": 3900,
+            "unit": "psi",
+            "cross_check": {"value": 3900, "unit": "psi"},
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(metrics), [])
+    self.write_json("metrics.json", {
+        "strength": {
+            "value": 3900,
+            "unit": "psi",
+            "cross_check": {"value": 3920, "unit": "psi"},
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("METRIC CROSS-CHECK MISMATCH", errors[0])
+
+  def test_cross_check_second_source_ref_is_recomputed(self):
+    csv_path = os.path.join(self.tmp.name, "cases.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("case,strength_psi\nA,4200\nB,3900\n")
+    data = self.write_json("summary.json", {"strength": 3900})
+    metrics = self.write_json("metrics.json", {
+        "strength": {
+            "value": 3900,
+            "unit": "psi",
+            "reduce": "min",
+            "inputs": [f"csv://{csv_path}?column=strength_psi"],
+            "cross_check": {
+                "value": 3900,
+                "unit": "psi",
+                "source_ref": f"json://{data}#strength",
+            },
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(metrics), [])
+    # The alternate source says 4100, so the cross-check must fail even
+    # though the primary value still matches its own derivation.
+    self.write_json("summary.json", {"strength": 4100})
+    errors = de.check_metrics_consistency(metrics)
+    # The alternate source now disagrees with both its declared value and the
+    # primary derivation.
+    self.assertEqual(len(errors), 2, errors)
+    self.assertTrue(all("CROSS-CHECK MISMATCH" in e for e in errors), errors)
+
+  def test_cross_check_tolerance_and_unit_rules(self):
+    data = self.write_json("approx.json", {"strength": 3905})
+    metrics = self.write_json("metrics.json", {
+        "strength": {
+            "value": 3900,
+            "unit": "psi",
+            "rtol": 0.01,
+            "cross_check": {
+                "value": 3905,
+                "unit": "psi",
+                "source_ref": f"json://{data}#strength",
+            },
+        },
+    })
+    self.assertEqual(de.check_metrics_consistency(metrics), [])
+
+    metrics = self.write_json("metrics.json", {
+        "strength": {
+            "value": 3900,
+            "unit": "psi",
+            "cross_check": {"value": 3900, "unit": "kPa"},
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("CROSS-CHECK UNIT MISMATCH", errors[0])
+
+    metrics = self.write_json("metrics.json", {
+        "strength": {
+            "value": 3900,
+            "unit": "psi",
+            "cross_check": {"value": 3910, "unit": "psi", "atol": 0.5},
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 1)
+    self.assertIn("METRIC CROSS-CHECK MISMATCH", errors[0])
+
+  def test_cross_check_invalid_declarations(self):
+    metrics = self.write_json("metrics.json", {
+        "not_object": {"value": 1, "cross_check": 2},
+        "no_primary": {"cross_check": {"value": 2}},
+        "empty": {"value": 1, "cross_check": {}},
+        "bad_tol": {
+            "value": 1,
+            "cross_check": {"value": 1, "rtol": -1},
+        },
+        "bad_both": {
+            "value": 1,
+            "cross_check": {
+                "value": 1,
+                "source_ref": "json://x#a",
+                "reduce": "sum",
+                "inputs": ["json://x#a"],
+            },
+        },
+    })
+    errors = de.check_metrics_consistency(metrics)
+    self.assertEqual(len(errors), 5, errors)
+    self.assertTrue(any("cross_check must be an object" in e for e in errors))
+    self.assertTrue(any("cross_check requires a primary value" in e
+                        for e in errors))
+    self.assertTrue(any("requires value, source_ref, or reduce" in e
+                        for e in errors))
+    self.assertTrue(any("rtol/atol must be finite" in e for e in errors))
+    self.assertTrue(any("not both" in e for e in errors))
 
 
 if __name__ == "__main__":
