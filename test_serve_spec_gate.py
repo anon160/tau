@@ -362,6 +362,41 @@ class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
     )
     self.assertFalse(any("METRIC" in f for f in failures), report)
 
+  async def test_precheck_does_not_duplicate_spec_gate_failures(self):
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "deliverables": [],
+          "constraints": [{
+              "source_doc": "spec.pdf",
+              "clause": "5.1",
+              "quantity": "compressive strength",
+              "unit": "psi",
+              "operator": ">=",
+              "threshold": 1000,
+              "applies_to": "compressive_strength",
+          }],
+      }, fh)
+    await self.agent.build_and_freeze_spec_suite("task", "plan")
+    out_dir = os.path.join(self.workdir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+    csv_path = os.path.join(out_dir, "strengths.csv")
+    with open(csv_path, "w", encoding="utf-8") as fh:
+      fh.write("case,strength_psi\nA,3900\nB,4200\n")
+    with open(self.metrics_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "compressive_strength": {
+              "value": 9999,
+              "unit": "psi",
+              "reduce": "min",
+              "inputs": [f"csv://{csv_path}?column=strength_psi"],
+          },
+      }, fh)
+    report, failures = await self.agent.precheck_deliverables(
+        "", f"Wrote {csv_path}"
+    )
+    self.assertTrue(any("METRIC MISMATCH" in f for f in failures), report)
+    self.assertEqual(len(failures), len(set(failures)), failures)
+
   async def test_corpus_constraints_excluded_from_baseline_lock(self):
     with open(os.path.join(self.workdir, "config.json"), "w", encoding="utf-8") as fh:
       json.dump({"max_iterations": 100, "cap": 5}, fh)

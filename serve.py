@@ -1557,7 +1557,9 @@ PYEOF"""
     spec_report, spec_failures = await self.run_verify_spec_gate()
     if spec_report:
       lines.append(spec_report)
-    failed.extend(spec_failures)
+    for item in spec_failures:
+      if item not in failed:
+        failed.append(item)
     return "\n".join(lines) or "No deliverable checks produced.", failed
 
   async def install_and_inventory(self) -> str:
