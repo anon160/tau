@@ -69,6 +69,52 @@ PLANNER_JSON = json.dumps({
 })
 
 
+class DeliverablePathExtractionTest(unittest.TestCase):
+  def setUp(self):
+    self.tmp = tempfile.TemporaryDirectory()
+    self.addCleanup(self.tmp.cleanup)
+    self.workdir = self.tmp.name
+    self.taskdir = os.path.join(self.workdir, "final_batch4__task__blind")
+    os.makedirs(os.path.join(self.taskdir, "output"))
+    self.zip_path = os.path.join(self.taskdir, "output", "submission.zip")
+    with zipfile.ZipFile(self.zip_path, "w") as zf:
+      zf.writestr("lateral_schedule.xlsx", "x")
+      zf.writestr("notes/design_basis.md", "x")
+
+  def test_relative_paths_resolve_against_task_workspace(self):
+    task = (
+        f"You are working in `{self.taskdir}`. Read `task.md` there. "
+        f"Write your deliverable to `{self.zip_path}`."
+    )
+    summary = (
+        "Created `output/submission.zip` containing `lateral_schedule.xlsx` "
+        "and `design_basis.md`. Ran `python3 /tmp/verify_spec.py`."
+    )
+    roots = serve.extract_task_workspace_dirs(task)
+    self.assertEqual(roots, [self.taskdir])
+    paths = serve.extract_deliverable_paths(
+        summary, "", self.workdir, roots=roots
+    )
+    self.assertEqual(paths, [self.zip_path])
+
+  def test_relative_paths_without_task_root_keep_workdir_behavior(self):
+    summary = "Wrote `output/submission.zip` and `memo.docx`."
+    paths = serve.extract_deliverable_paths(summary, "", self.workdir)
+    self.assertEqual(
+        paths,
+        [
+            os.path.join(self.workdir, "output", "submission.zip"),
+            os.path.join(self.workdir, "memo.docx"),
+        ],
+    )
+
+  def test_workspace_root_inferred_from_output_deliverable(self):
+    task = f"Write your deliverable to `{self.zip_path}`."
+    self.assertEqual(
+        serve.extract_task_workspace_dirs(task), [self.taskdir]
+    )
+
+
 class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
   def setUp(self):
     self.tmp = tempfile.TemporaryDirectory()
@@ -255,6 +301,59 @@ class SpecGateIntegrationTest(unittest.IsolatedAsyncioTestCase):
       json.dump({"voltage_drop": {"value": 1.5, "unit": "%"}}, fh)
     report, failures = await self.agent.run_verify_spec_gate()
     self.assertIn("SPEC GATE PASSED", report)
+
+  async def test_precheck_uses_task_workspace_and_ignores_harness_files(self):
+    taskdir = os.path.join(self.workdir, "final_batch4__task__blind")
+    out_dir = os.path.join(taskdir, "output")
+    os.makedirs(out_dir, exist_ok=True)
+    zip_path = os.path.join(out_dir, "submission.zip")
+    report_csv = os.path.join(out_dir, "report.csv")
+    with open(report_csv, "w", encoding="utf-8") as fh:
+      fh.write("item,total\nsteel,12.5\n")
+    with zipfile.ZipFile(zip_path, "w") as zf:
+      zf.write(report_csv, "report.csv")
+    with open(self.spec_path, "w", encoding="utf-8") as fh:
+      json.dump({
+          "deliverables": [report_csv],
+          "constraints": [{
+              "source_doc": "spec.pdf",
+              "clause": "4.1",
+              "quantity": "compressive strength",
+              "unit": "psi",
+              "operator": ">=",
+              "threshold": 4000,
+              "applies_to": "compressive_strength",
+          }],
+      }, fh)
+    task = (
+        f"You are working in `{taskdir}`. "
+        f"Write your deliverable to `{zip_path}`."
+    )
+    self.session.instruction = task
+    summary = (
+        "Created `output/submission.zip` containing `report.csv`. "
+        "Ran `python3 /tmp/verify_spec.py`."
+    )
+    await self.agent.build_and_freeze_spec_suite(task, summary)
+    self.assertIn(zip_path, self.agent.spec_deliverables)
+    self.assertIn(report_csv, self.agent.spec_deliverables)
+    self.assertNotIn(
+        os.path.join(self.workdir, "output", "submission.zip"),
+        self.agent.spec_deliverables,
+    )
+    self.assertNotIn(
+        os.path.join(self.workdir, "report.csv"),
+        self.agent.spec_deliverables,
+    )
+    self.assertNotIn(
+        os.path.join(self.workdir, "verify_spec.py"),
+        self.agent.spec_deliverables,
+    )
+    self.write_metrics(4500)
+    report, failures = await self.agent.precheck_deliverables("", summary)
+    self.assertEqual(failures, [], report)
+    self.assertNotIn("MISSING", report)
+    self.assertIn(zip_path, report)
 
   async def test_precheck_expands_zip_deliverables(self):
     out_dir = os.path.join(self.workdir, "output")

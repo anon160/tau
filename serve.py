@@ -37,6 +37,7 @@ import re
 import shlex
 import sys
 import types
+import zipfile
 from typing import Any
 
 import openai
@@ -955,8 +956,110 @@ def append_unresolved_failures(summary: str, failures: list[str]) -> str:
   )
 
 
+# Harness-owned files that workers may mention in summaries or planner JSON.
+# They are never task deliverables, even if their names resemble output files.
+HARNESS_INTERNAL_FILES = frozenset({
+    "verify_spec.py",
+    "spec_constraints.json",
+    "deliverable_metrics.json",
+    "deliverable_metrics.template.json",
+    "ple_extract.py",
+    "deliverable_extractors.py",
+})
+WORKSPACE_DIRECTIVE_RE = re.compile(
+    r"(?i)\b(?:working\s+in|work\s+in|working\s+directory(?:\s+is)?|"
+    r"workdir(?:\s+is)?|workspace(?:\s+(?:root|directory))?(?:\s+is)?|"
+    r"project\s+(?:documents\s+are\s+under|folder\s+is|directory\s+is|"
+    r"root\s+is))\s+[`'\"]?(?P<path>/[^`'\"\s)]+)[`'\"]?"
+)
+ABSOLUTE_DELIVERABLE_RE = re.compile(
+    r"(?i)\b(?:write|save|deliver|submit|produce)\s+(?:your\s+)?"
+    r"(?:deliverable|output|submission|it)\s+(?:to|as|at)\s+"
+    r"[`'\"]?(?P<path>/[^`'\"\s)]+)[`'\"]?"
+)
+
+
+def _clean_abs_path(raw: str) -> str:
+  path = raw.strip().strip("`'\"()[]").rstrip(".,;:")
+  if path != "/":
+    path = path.rstrip("/")
+  return posixpath.normpath(path)
+
+
+def extract_task_workspace_dirs(task: str) -> list[str]:
+  """Extracts absolute task workspace roots named in the task instruction.
+
+  PLE tasks often run with a parent `workdir` (for example `/filesystem`) while
+  the instruction names a project directory below it and refers to deliverables
+  relative to that directory (`output/submission.zip`). Resolving those paths
+  against the project root avoids checking `/filesystem/output/submission.zip`.
+  """
+  if not task:
+    return []
+  roots: list[str] = []
+
+  def add(path: str) -> None:
+    norm = _clean_abs_path(path)
+    if norm and posixpath.isabs(norm) and norm not in roots:
+      roots.append(norm)
+
+  for match in WORKSPACE_DIRECTIVE_RE.finditer(task):
+    add(match.group("path"))
+  if not roots:
+    # Fallback for instructions that name `<workspace>/output/<deliverable>`
+    # without an explicit "working in" sentence.
+    for match in ABSOLUTE_DELIVERABLE_RE.finditer(task):
+      path = _clean_abs_path(match.group("path"))
+      parent = posixpath.dirname(path)
+      if posixpath.basename(parent) == "output":
+        add(posixpath.dirname(parent))
+  return roots
+
+
+def _is_internal_deliverable(raw: str) -> bool:
+  base = posixpath.basename(raw.replace("\\", "/")).lower()
+  return base in HARNESS_INTERNAL_FILES
+
+
+def _resolve_deliverable(
+    raw: str, workdir: str, roots: list[str]
+) -> str | None:
+  raw = raw.strip().strip("`'\"()[]").rstrip(".,;:")
+  if not raw or raw.startswith("//") or "://" in raw:
+    return None
+  if _is_internal_deliverable(raw):
+    return None
+  if posixpath.isabs(raw):
+    return posixpath.normpath(raw)
+  if roots:
+    root = roots[0]
+    root_base = posixpath.basename(root)
+    # A summary may name the workspace directory explicitly rather than a path
+    # relative to it (for example `task_dir/output/report.pdf`).
+    if raw == root_base or raw.startswith(root_base + "/"):
+      return posixpath.normpath(posixpath.join(workdir, raw))
+    return posixpath.normpath(posixpath.join(root, raw))
+  return posixpath.normpath(posixpath.join(workdir, raw))
+
+
+def _archive_member_names(paths: list[str]) -> set[str]:
+  names: set[str] = set()
+  for path in paths:
+    try:
+      if not os.path.isfile(path):
+        continue
+      with zipfile.ZipFile(path) as zf:
+        for info in zf.infolist():
+          if info.is_dir():
+            continue
+          names.add(posixpath.basename(info.filename).lower())
+    except Exception:
+      continue
+  return names
+
+
 def extract_deliverable_paths(
-    plan: str, summary: str, workdir: str
+    plan: str, summary: str, workdir: str, roots: list[str] | None = None
 ) -> list[str]:
   """Extracts unique candidate deliverable file paths from `summary` and `plan`.
 
@@ -964,29 +1067,54 @@ def extract_deliverable_paths(
     plan: Planner output text.
     summary: Worker summary text.
     workdir: Task container working directory.
+    roots: Optional task workspace roots for resolving relative paths.
 
   Returns:
     Deduplicated list of normalized candidate file paths (up to 50).
   """
-  seen: set[str] = set()
-  paths: list[str] = []
+  roots = list(roots or [])
+  candidates: list[tuple[str, str]] = []
   for text in (summary, plan):
     if not text:
       continue
     for match in DELIVERABLE_PATH_RE.finditer(text):
       raw = match.group(1).lstrip("`'\"(:[{").rstrip("`'\".,;:)]}")
-      if not raw or raw.startswith("//") or "://" in text[max(0, match.start() - 8):match.start() + 3]:
+      if (
+          not raw
+          or raw.startswith("//")
+          or "://" in text[max(0, match.start() - 8):match.start() + 3]
+      ):
         continue
-      norm = (
-          posixpath.normpath(raw)
-          if posixpath.isabs(raw)
-          else posixpath.normpath(posixpath.join(workdir, raw))
-      )
-      if norm not in seen:
-        seen.add(norm)
-        paths.append(norm)
-        if len(paths) >= 50:
-          return paths
+      norm = _resolve_deliverable(raw, workdir, roots)
+      if norm:
+        candidates.append((raw, norm))
+
+  # Files listed as contents of a submitted archive are checked through that
+  # archive, not as standalone files at the task root.
+  archives = [
+      norm for raw, norm in candidates if raw.lower().endswith(".zip")
+  ]
+  members = _archive_member_names(archives)
+  if members:
+    filtered: list[tuple[str, str]] = []
+    for raw, norm in candidates:
+      posix_raw = raw.replace("\\", "/")
+      if (
+          posixpath.dirname(posix_raw) in ("", ".")
+          and posixpath.basename(posix_raw).lower() in members
+      ):
+        continue
+      filtered.append((raw, norm))
+    candidates = filtered
+
+  seen: set[str] = set()
+  paths: list[str] = []
+  for _raw, norm in candidates:
+    if norm not in seen:
+      seen.add(norm)
+      paths.append(norm)
+      if len(paths) >= 50:
+        break
   return paths
 
 
@@ -1298,7 +1426,10 @@ PYEOF"""
       A tuple `(report_text, failures)` where `report_text` is a human-readable
       summary for `VERIFIER` and `failures` is a list of failure descriptions.
     """
-    paths = extract_deliverable_paths(plan, summary, self.session.workdir)
+    roots = extract_task_workspace_dirs(self.session.instruction)
+    paths = extract_deliverable_paths(
+        plan, summary, self.session.workdir, roots=roots
+    )
     if not paths:
       lines = ["No candidate deliverable paths extracted from plan/summary."]
       spec_report, spec_failures = await self.run_verify_spec_gate()
@@ -1790,7 +1921,10 @@ PYEOF"""
           existing.add(key)
           constraints.append(c)
 
-    deliverables = extract_deliverable_paths(plan, "", self.session.workdir)
+    roots = extract_task_workspace_dirs(task)
+    deliverables = extract_deliverable_paths(
+        plan, "", self.session.workdir, roots=roots
+    )
     if raw_json:
       try:
         parsed_meta = json.loads(spec_constraints.strip_fence(raw_json))
@@ -1798,9 +1932,9 @@ PYEOF"""
             parsed_meta.get("deliverables"), list
         ):
           for d in parsed_meta["deliverables"]:
-            p = str(d).strip()
-            if p and not p.startswith("/"):
-              p = posixpath.normpath(posixpath.join(self.session.workdir, p))
+            p = _resolve_deliverable(
+                str(d), self.session.workdir, roots
+            )
             if p and p not in deliverables:
               deliverables.append(p)
       except Exception:
@@ -2086,7 +2220,12 @@ PYEOF"""
     metrics_path = os.environ.get("VERIFY_METRICS_PATH", VERIFY_METRICS_DEFAULT)
     paths = list(
         dict.fromkeys(
-            extract_deliverable_paths("", summary, self.session.workdir)
+            extract_deliverable_paths(
+                "",
+                summary,
+                self.session.workdir,
+                roots=extract_task_workspace_dirs(self.session.instruction),
+            )
             + self.spec_deliverables
             + [metrics_path]
         )
